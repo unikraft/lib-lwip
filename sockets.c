@@ -491,6 +491,14 @@ get_lwip_socket_events(struct lwip_sock *sock)
 
 		if (state & NETCONN_TCP_POLL_READ_CLOSED)
 			events |= EPOLLRDHUP;
+		/* Both directions are shut, or the pcb is gone (err_tcp()
+		 * leaves only READ_CLOSED): report a hang-up, as Linux does.
+		 */
+		if ((state & (NETCONN_TCP_POLL_READ_CLOSED |
+			      NETCONN_TCP_POLL_WRITE_OPEN |
+			      NETCONN_TCP_POLL_LISTEN)) ==
+		    NETCONN_TCP_POLL_READ_CLOSED)
+			events |= EPOLLHUP;
 		if (state & NETCONN_TCP_POLL_LISTEN) {
 			invalid = NETCONN_FLAG_MBOXCLOSED;
 			mbox = &conn->acceptmbox;
