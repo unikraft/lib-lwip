@@ -1,5 +1,5 @@
 diff --git a/src/core/tcp.c b/src/core/tcp.c
-index 1434e62..13f8b6a 100644
+index 1434e62..1be3374 100644
 --- a/src/core/tcp.c
 +++ b/src/core/tcp.c
 @@ -228,6 +228,35 @@ tcp_free_listen(struct tcp_pcb *pcb)
@@ -38,16 +38,24 @@ index 1434e62..13f8b6a 100644
  /**
   * Called periodically to dispatch TCP timers.
   */
-@@ -581,7 +610,7 @@ tcp_abandon(struct tcp_pcb *pcb, int reset)
+@@ -580,8 +609,14 @@ tcp_abandon(struct tcp_pcb *pcb, int reset)
+      are in an active state, call the receive function associated with
       the PCB with a NULL argument, and send an RST to the remote end. */
    if (pcb->state == TIME_WAIT) {
-     tcp_pcb_remove(&tcp_tw_pcbs, pcb);
+-    tcp_pcb_remove(&tcp_tw_pcbs, pcb);
 -    tcp_free(pcb);
++    TCP_RMV(&tcp_tw_pcbs, pcb);
++    tcp_pcb_purge(pcb);
++    LWIP_ASSERT("unsent segments leaking", pcb->unsent == NULL);
++    LWIP_ASSERT("unacked segments leaking", pcb->unacked == NULL);
++#if TCP_QUEUE_OOSEQ
++    LWIP_ASSERT("ooseq segments leaking", pcb->ooseq == NULL);
++#endif /* TCP_QUEUE_OOSEQ */
 +    tcp_free_timewait(pcb, ERR_ABRT);
    } else {
      int send_rst = 0;
      u16_t local_port = 0;
-@@ -1513,7 +1542,7 @@ tcp_slowtmr_start:
+@@ -1513,7 +1548,7 @@ tcp_slowtmr_start:
        }
        pcb2 = pcb;
        pcb = pcb->next;
