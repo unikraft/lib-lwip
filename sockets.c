@@ -468,7 +468,9 @@ static struct posix_socket_ops lwip_posix_socket_ops = {
 	.poll_setup	= lwip_posix_socket_poll_setup,
 };
 
+#ifdef CONFIG_LWIP_IPV4
 POSIX_SOCKET_FAMILY_REGISTER(AF_INET, &lwip_posix_socket_ops);
+#endif /* CONFIG_LWIP_IPV4 */
 
 #ifdef CONFIG_LWIP_IPV6
 POSIX_SOCKET_FAMILY_REGISTER(AF_INET6, &lwip_posix_socket_ops);
