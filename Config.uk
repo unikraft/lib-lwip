@@ -347,11 +347,12 @@ if LWIP_SOCKET
 
 	config LWIP_TEST
 		bool "Enable unit tests"
-		depends on LWIP_TCP && LWIP_LOOPIF && LWIP_IPV4
+		depends on LWIP_TCP && LWIP_LOOPIF && (LWIP_IPV4 || LWIP_IPV6)
 		select LIBUKTEST
 		select LIBPOSIX_POLL
 		help
-			The tests use IPv4 TCP sockets on the loop interface.
+			Test configured socket families and, when IPv4 is enabled, TCP
+			sockets on the loop interface.
 endif
 
 menuconfig LWIP_DEBUG
