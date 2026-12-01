@@ -668,9 +668,8 @@ err_t uknetdev_init(struct netif *nf)
 #define NETIF_INPUT tcpip_input
 #endif /*CONFIG_LWIP_NOTHREADS */
 
-struct netif *uknetdev_addif(struct uk_netdev *n
+struct netif *uknetdev_addif(struct uk_netdev *n,
 #if LWIP_IPV4
-			     ,
 			     const ip4_addr_t *ipaddr,
 			     const ip4_addr_t *netmask,
 			     const ip4_addr_t *gw,
