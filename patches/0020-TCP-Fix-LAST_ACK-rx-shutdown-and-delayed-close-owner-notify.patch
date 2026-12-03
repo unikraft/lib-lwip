@@ -1,0 +1,65 @@
+From: Jonas Borchelt <git.jb@connected.link>
+Subject: [PATCH] TCP: detach netconn on LAST_ACK/TIME_WAIT shut_rx and notify owner in tcp_input_delayed_close
+
+When an application half-closes TX with shutdown(SHUT_WR) after receiving a
+peer FIN, the TCP PCB moves from CLOSE_WAIT to LAST_ACK while still owned by
+its netconn (errf=err_tcp, callback_arg=conn, conn->pcb.tcp=pcb). When the
+application subsequently reads EOF, netconn_recv_data_tcp() automatically
+calls netconn_close_shutdown(conn, NETCONN_SHUT_RD).
+
+lwip_netconn_do_close_internal() previously treated shut_rx as a full close
+(shut_close=1) only in FIN_WAIT_1, FIN_WAIT_2, and CLOSING, omitting LAST_ACK
+and TIME_WAIT even though TX is already closed in both states. As a result,
+it kept err_tcp/callback_arg/conn->pcb.tcp attached while calling
+tcp_shutdown(tpcb, 1, 0), which set TF_RXCLOSED. When the peer's final ACK
+then triggered TF_CLOSED in tcp_input_delayed_close(), the
+!(pcb->flags & TF_RXCLOSED) guard skipped TCP_EVENT_ERR(..., ERR_CLSD) and
+freed the PCB, leaving conn->pcb.tcp dangling for the subsequent close() ->
+tcp_close_shutdown().
+
+Fix both halves of the lifetime bug:
+1. In lwip_netconn_do_close_internal(), include LAST_ACK and TIME_WAIT in the
+   shut_rx -> shut_close=1 states (keeping CLOSE_WAIT as half-close so
+   applications can still write after reading EOF).
+2. In tcp_input_delayed_close(), under LWIP_CALLBACK_API notify any
+   still-attached owner (pcb->errf != NULL) even if TF_RXCLOSED is set,
+   matching tcp_input() (TF_RESET), tcp_slowtmr(), tcp_abandon(), and
+   tcp_free_timewait(). This also protects deferred close (!close_finished)
+   where err_tcp/callback_arg are restored after TF_RXCLOSED was set.
+
+Signed-off-by: Jonas Borchelt <git.jb@connected.link>
+---
+--- a/src/api/api_msg.c
++++ b/src/api/api_msg.c
+@@ -959,7 +959,9 @@
+   } else if (shut_rx &&
+              ((tpcb->state == FIN_WAIT_1) ||
+               (tpcb->state == FIN_WAIT_2) ||
+-              (tpcb->state == CLOSING))) {
++              (tpcb->state == CLOSING) ||
++              (tpcb->state == LAST_ACK) ||
++              (tpcb->state == TIME_WAIT))) {
+     shut_close = 1;
+   } else if (shut_tx && ((tpcb->flags & TF_RXCLOSED) != 0)) {
+     shut_close = 1;
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -681,10 +681,15 @@
+   if (recv_flags & TF_CLOSED) {
+     /* The connection has been closed and we will deallocate the
+         PCB. */
++#if LWIP_CALLBACK_API
++    if (!(pcb->flags & TF_RXCLOSED) || pcb->errf != NULL) {
++#else /* LWIP_CALLBACK_API */
+     if (!(pcb->flags & TF_RXCLOSED)) {
+-      /* Connection closed although the application has only shut down the
+-          tx side: call the PCB's err callback and indicate the closure to
+-          ensure the application doesn't continue using the PCB. */
++#endif /* LWIP_CALLBACK_API */
++      /* Notify any still-attached owner (e.g. half-closed TX/RX or deferred
++          close with restored err/arg callbacks) before freeing the PCB so it
++          cannot retain a dangling pointer. Detached owners clear errf and
++          callback_arg before closing. */
+       TCP_EVENT_ERR(pcb->state, pcb->errf, pcb->callback_arg, ERR_CLSD);
+     }
+     tcp_pcb_remove(&tcp_active_pcbs, pcb);
