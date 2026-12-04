@@ -55,6 +55,22 @@
 
 #include <uk/essentials.h>
 
+#if CONFIG_LWIP_THREADS && LWIP_TCPIP_CORE_LOCKING
+#include "tx_notify.h"
+
+__thread int uknetdev_defer_notify;
+static __thread struct uk_netdev *pending_tx;
+
+void uknetdev_tx_flush_pending(void)
+{
+	struct uk_netdev *dev = pending_tx;
+
+	pending_tx = NULL;
+	if (dev)
+		uk_netdev_tx_flush(dev, 0);
+}
+#endif
+
 /*
  * NOTE: We do not support ETH_PAD_SIZE with uknetdev.
  *       According to https://lwn.net/Articles/89597/, the gain of doing padding
@@ -137,6 +153,7 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 	struct pbuf *q;
 	struct uk_netbuf *nb;
 	char *wpos;
+	int defer = 0;
 	int ret;
 
 	UK_ASSERT(nf);
@@ -175,9 +192,28 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 	nb->len = p->tot_len;
 
 	/* Transmit packet */
-	do {
-		ret = uk_netdev_tx_one(dev, 0, nb);
-	} while (uk_netdev_status_notready(ret));
+#if CONFIG_LWIP_THREADS && LWIP_TCPIP_CORE_LOCKING
+	defer = uknetdev_defer_notify && dev->tx_one_deferred;
+	if (defer && pending_tx && pending_tx != dev)
+		uknetdev_tx_flush_pending();
+#endif
+	for (;;) {
+		ret = defer ? uk_netdev_tx_one_deferred(dev, 0, nb) :
+			uk_netdev_tx_one(dev, 0, nb);
+		if (!uk_netdev_status_notready(ret))
+			break;
+#if CONFIG_LWIP_THREADS && LWIP_TCPIP_CORE_LOCKING
+		if (defer) {
+			/* An earlier owner may still need a kick. */
+			uk_netdev_tx_flush(dev, 0);
+			pending_tx = NULL;
+		}
+#endif
+	}
+#if CONFIG_LWIP_THREADS && LWIP_TCPIP_CORE_LOCKING
+	if (defer && uk_netdev_status_successful(ret))
+		pending_tx = dev;
+#endif
 	if (unlikely(ret < 0)) {
 		LWIP_DEBUGF(NETIF_DEBUG,
 			    ("%s: %c%c%u: Failed to send %"PRIu16" bytes\n",
