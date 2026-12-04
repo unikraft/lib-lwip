@@ -34,7 +34,12 @@
 #include <lwip/sys.h>
 #include <lwip/tcpip.h>
 
+#include <uk/arch.h>
 #include <uk/essentials.h>
+#include <uk/pcpuvar.h>
+#include <uk/plat/config.h>
+#include <uk/plat/time.h>
+#include <uk/thread.h>
 
 #if CONFIG_LWIP_UKNETDEV && LWIP_TCPIP_CORE_LOCKING
 #include "tx_notify.h"
@@ -66,9 +71,52 @@ void sys_mutex_free(sys_mutex_t *mtx)
 	sys_mutex_set_invalid(mtx);
 }
 
+#if CONFIG_LWIP_CORE_ADAPTIVE_SPIN && LWIP_TCPIP_CORE_LOCKING
+#define CORE_SPIN_BUDGET ukarch_time_usec_to_nsec(8)
+
+static unsigned int core_owner_cpu = CONFIG_UKPLAT_CPU_MAXCOUNT;
+
+static void core_mutex_lock(struct uk_mutex *lock)
+{
+	unsigned int caller = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+	__nsec deadline;
+
+	if (uk_mutex_trylock(lock))
+		goto acquired;
+
+	deadline = ukplat_monotonic_clock() + CORE_SPIN_BUDGET;
+	do {
+		const struct uk_thread *owner = uk_mutex_owner_snapshot(lock);
+		unsigned int cpu = __atomic_load_n(&core_owner_cpu,
+						   __ATOMIC_RELAXED);
+
+		if (!owner) {
+			if (uk_mutex_trylock(lock))
+				goto acquired;
+		} else if (cpu == caller || cpu >= CONFIG_UKPLAT_CPU_MAXCOUNT ||
+			   owner != __atomic_load_n(&uk_pcpuvar_lval(cpu,
+							 __uk_sched_thread_current),
+						    __ATOMIC_RELAXED)) {
+			break;
+		}
+		uk_arch_spinwait();
+	} while (ukplat_monotonic_clock() < deadline);
+
+	uk_mutex_lock(lock);
+acquired:
+	caller = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+	__atomic_store_n(&core_owner_cpu, caller, __ATOMIC_RELAXED);
+}
+#endif /* CONFIG_LWIP_CORE_ADAPTIVE_SPIN && LWIP_TCPIP_CORE_LOCKING */
+
 void sys_mutex_lock(sys_mutex_t *mtx)
 {
-	uk_mutex_lock(&mtx->mtx);
+#if CONFIG_LWIP_CORE_ADAPTIVE_SPIN && LWIP_TCPIP_CORE_LOCKING
+	if (mtx == &lock_tcpip_core)
+		core_mutex_lock(&mtx->mtx);
+	else
+#endif /* CONFIG_LWIP_CORE_ADAPTIVE_SPIN && LWIP_TCPIP_CORE_LOCKING */
+		uk_mutex_lock(&mtx->mtx);
 #if CONFIG_LWIP_UKNETDEV && LWIP_TCPIP_CORE_LOCKING
 	if (mtx == &lock_tcpip_core)
 		uknetdev_defer_notify = 1;
@@ -78,6 +126,11 @@ void sys_mutex_lock(sys_mutex_t *mtx)
 /* Signals on mutex. */
 void sys_mutex_unlock(sys_mutex_t *mtx)
 {
+#if CONFIG_LWIP_CORE_ADAPTIVE_SPIN && LWIP_TCPIP_CORE_LOCKING
+	if (mtx == &lock_tcpip_core)
+		__atomic_store_n(&core_owner_cpu, CONFIG_UKPLAT_CPU_MAXCOUNT,
+				 __ATOMIC_RELAXED);
+#endif
 #if CONFIG_LWIP_UKNETDEV && LWIP_TCPIP_CORE_LOCKING
 	if (mtx == &lock_tcpip_core) {
 		uknetdev_defer_notify = 0;
