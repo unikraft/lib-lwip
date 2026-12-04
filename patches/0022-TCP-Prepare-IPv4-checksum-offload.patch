@@ -1,0 +1,48 @@
+--- a/src/include/lwip/netif.h
++++ b/src/include/lwip/netif.h
+@@ -107,1 +107,5 @@
+ #define NETIF_FLAG_MLD6         0x40U
++#if CONFIG_LWIP_UKNETDEV_TX_CSUM
++/** The link output can complete an IPv4 TCP pseudo-header checksum. */
++#define NETIF_FLAG_TX_TCP_CSUM  0x80U
++#endif
+--- a/src/include/lwip/pbuf.h
++++ b/src/include/lwip/pbuf.h
+@@ -183,1 +183,5 @@
+ #define PBUF_FLAG_TCP_FIN   0x20U
++#if CONFIG_LWIP_UKNETDEV_TX_CSUM
++/** The TCP checksum contains only the IPv4 pseudo-header sum. */
++#define PBUF_FLAG_TX_TCP_CSUM 0x40U
++#endif
+--- a/src/core/ipv4/etharp.c
++++ b/src/core/ipv4/etharp.c
+@@ -1026,2 +1026,7 @@
+       p = pbuf_clone(PBUF_LINK, PBUF_RAM, q);
++#if CONFIG_LWIP_UKNETDEV_TX_CSUM
++      if (p != NULL) {
++        p->flags |= q->flags & PBUF_FLAG_TX_TCP_CSUM;
++      }
++#endif
+     } else {
+--- a/src/core/tcp_out.c
++++ b/src/core/tcp_out.c
+@@ -73,2 +73,5 @@
+ #include "lwip/inet_chksum.h"
++#if CONFIG_LWIP_UKNETDEV_TX_CSUM
++#include "lwip/prot/ip4.h"
++#endif
+ #include "lwip/stats.h"
+@@ -1567,2 +1570,13 @@
+ #if CHECKSUM_GEN_TCP
++#if CONFIG_LWIP_UKNETDEV_TX_CSUM
++  seg->p->flags &= (u8_t)~PBUF_FLAG_TX_TCP_CSUM;
++  if ((netif->flags & NETIF_FLAG_TX_TCP_CSUM) &&
++      IP_IS_V4(&pcb->remote_ip) && seg->p->tot_len + IP_HLEN <= netif->mtu &&
++      !ip4_addr_isloopback(ip_2_ip4(&pcb->remote_ip)) &&
++      !ip4_addr_cmp(ip_2_ip4(&pcb->remote_ip), netif_ip4_addr(netif))) {
++    seg->tcphdr->chksum = (u16_t)~inet_chksum_pseudo(NULL, IP_PROTO_TCP,
++        seg->p->tot_len, ip_2_ip4(&pcb->local_ip), ip_2_ip4(&pcb->remote_ip));
++    seg->p->flags |= PBUF_FLAG_TX_TCP_CSUM;
++  } else
++#endif
+   IF__NETIF_CHECKSUM_ENABLED(netif, NETIF_CHECKSUM_GEN_TCP) {
