@@ -1,0 +1,98 @@
+From: Jonas Borchelt <git.jb@connected.link>
+Subject: [PATCH] TCP: recycle TIME_WAIT PCB on acceptable new SYN (RFC 1122 4.2.2.13)
+
+When a client reuses a 4-tuple whose previous server-side connection is
+still in TIME_WAIT (2*MSL = 120 s), lwIP previously answered the new SYN
+with a bare ACK and discarded it, stalling the new connection until
+2*MSL expiry. Under sustained short-lived HTTP load where clients or
+reverse proxies reuse ephemeral source ports, this causes multi-second
+connection stalls while the server is idle.
+
+Implement RFC 1122 section 4.2.2.13 in tcp_timewait_input() / tcp_input():
+- Keep in-window SYNs unchanged (RST).
+- For an out-of-window bare SYN (SYN set, ACK clear) with
+  TCP_SEQ_GT(seqno, pcb->rcv_nxt), unlink and purge the TIME_WAIT PCB,
+  release it via tcp_free_timewait(pcb, ERR_CLSD) (preserving owner
+  notification), and return 1 so tcp_input() falls through to the normal
+  LISTEN lookup (creating a fresh SYN_RCVD PCB if a listener matches, or
+  sending RST if no listener exists).
+- Keep all other cases unchanged: SYN with seqno <= rcv_nxt or SYN+ACK
+  sends ACK, in-sequence RST behaves as before, and FIN restarts the
+  2*MSL timer.
+
+Signed-off-by: Jonas Borchelt <git.jb@connected.link>
+---
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -93,7 +93,7 @@
+ static void tcp_parseopt(struct tcp_pcb *pcb);
+ 
+ static void tcp_listen_input(struct tcp_pcb_listen *pcb);
+-static void tcp_timewait_input(struct tcp_pcb *pcb);
++static int tcp_timewait_input(struct tcp_pcb *pcb);
+ 
+ static int tcp_input_delayed_close(struct tcp_pcb *pcb);
+ 
+@@ -375,7 +375,10 @@
+                                        tcphdr_opt2, p) == ERR_OK)
+ #endif
+         {
+-          tcp_timewait_input(pcb);
++          if (tcp_timewait_input(pcb)) {
++            pcb = NULL;
++            break;
++          }
+         }
+         pbuf_free(p);
+         return;
+@@ -818,7 +821,7 @@
+  * @note the segment which arrived is saved in global variables, therefore only the pcb
+  *       involved is passed as a parameter to this function
+  */
+-static void
++static int
+ tcp_timewait_input(struct tcp_pcb *pcb)
+ {
+   /* RFC 1337: in TIME_WAIT, ignore RST and ACK FINs + any 'acceptable' segments */
+@@ -848,7 +851,7 @@
+         }
+       }
+     }
+-    return;
++    return 0;
+   }
+ 
+   LWIP_ASSERT("tcp_timewait_input: invalid pcb", pcb != NULL);
+@@ -861,8 +864,22 @@
+       /* If the SYN is in the window it is an error, send a reset */
+       tcp_rst(pcb, ackno, seqno + tcplen, ip_current_dest_addr(),
+               ip_current_src_addr(), tcphdr->dest, tcphdr->src);
+-      return;
++      return 0;
+     }
++    /* RFC 1122 4.2.2.13: recycle TIME_WAIT PCB for a new bare SYN whose
++       initial sequence number is strictly greater than rcv_nxt, letting
++       tcp_input() hand the segment to a matching LISTEN PCB (or RST). */
++    if (!(flags & TCP_ACK) && TCP_SEQ_GT(seqno, pcb->rcv_nxt)) {
++      TCP_RMV(&tcp_tw_pcbs, pcb);
++      tcp_pcb_purge(pcb);
++      LWIP_ASSERT("unsent segments leaking", pcb->unsent == NULL);
++      LWIP_ASSERT("unacked segments leaking", pcb->unacked == NULL);
++#if TCP_QUEUE_OOSEQ
++      LWIP_ASSERT("ooseq segments leaking", pcb->ooseq == NULL);
++#endif /* TCP_QUEUE_OOSEQ */
++      tcp_free_timewait(pcb, ERR_CLSD);
++      return 1;
++    }
+   } else if (flags & TCP_FIN) {
+     /* - eighth, check the FIN bit: Remain in the TIME-WAIT state.
+          Restart the 2 MSL time-wait timeout.*/
+@@ -874,7 +891,7 @@
+     tcp_ack_now(pcb);
+     tcp_output(pcb);
+   }
+-  return;
++  return 0;
+ }
+ 
+ /**

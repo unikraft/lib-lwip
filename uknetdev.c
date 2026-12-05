@@ -32,6 +32,7 @@
  */
 
 #include <uk/config.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -51,9 +52,32 @@
 #include "lwip/ethip6.h"
 #include "netif/etharp.h"
 #include "netif/ethernet.h"
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM || CONFIG_LWIP_UKNETDEV_RX_CSUM
+#include "lwip/inet_chksum.h"
+#include "lwip/prot/ethernet.h"
+#include "lwip/prot/ip.h"
+#include "lwip/prot/ip4.h"
+#include "lwip/prot/tcp.h"
+#endif
 #include <uk/atomic.h>
 
 #include <uk/essentials.h>
+
+#if CONFIG_LWIP_THREADS && LWIP_TCPIP_CORE_LOCKING
+#include "tx_notify.h"
+
+__thread int uknetdev_defer_notify;
+static __thread struct uk_netdev *pending_tx;
+
+void uknetdev_tx_flush_pending(void)
+{
+	struct uk_netdev *dev = pending_tx;
+
+	pending_tx = NULL;
+	if (dev)
+		uk_netdev_tx_flush(dev, 0);
+}
+#endif
 
 /*
  * NOTE: We do not support ETH_PAD_SIZE with uknetdev.
@@ -130,6 +154,30 @@ static uint16_t netif_alloc_rxpkts(void *argp, struct uk_netbuf *nb[],
 	return i;
 }
 
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+static int uknetdev_tx_tcp_checksum(struct uk_netbuf *nb)
+{
+	const struct eth_hdr *eth = nb->data;
+	const struct ip_hdr *ip;
+	__u16 start;
+
+	if (nb->len < SIZEOF_ETH_HDR + IP_HLEN ||
+	    eth->type != PP_HTONS(ETHTYPE_IP))
+		return -EINVAL;
+
+	ip = (const struct ip_hdr *)((const char *)nb->data + SIZEOF_ETH_HDR);
+	start = SIZEOF_ETH_HDR + IPH_HL_BYTES(ip);
+	if (IPH_V(ip) != 4 || IPH_HL_BYTES(ip) < IP_HLEN ||
+	    IPH_PROTO(ip) != IP_PROTO_TCP || start + TCP_HLEN > nb->len)
+		return -EINVAL;
+
+	nb->csum_start = start;
+	nb->csum_offset = offsetof(struct tcp_hdr, chksum);
+	nb->flags |= UK_NETBUF_F_PARTIAL_CSUM | UK_NETBUF_F_DATA_VALID;
+	return 0;
+}
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM */
+
 static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 {
 	struct uk_netdev *dev;
@@ -137,6 +185,7 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 	struct pbuf *q;
 	struct uk_netbuf *nb;
 	char *wpos;
+	int defer = 0;
 	int ret;
 
 	UK_ASSERT(nf);
@@ -174,10 +223,36 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 	}
 	nb->len = p->tot_len;
 
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+	if ((p->flags & PBUF_FLAG_TX_TCP_CSUM) && uknetdev_tx_tcp_checksum(nb)) {
+		uk_netbuf_free_single(nb);
+		return ERR_IF;
+	}
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM */
+
 	/* Transmit packet */
-	do {
-		ret = uk_netdev_tx_one(dev, 0, nb);
-	} while (uk_netdev_status_notready(ret));
+#if CONFIG_LWIP_THREADS && LWIP_TCPIP_CORE_LOCKING
+	defer = uknetdev_defer_notify && dev->tx_one_deferred;
+	if (defer && pending_tx && pending_tx != dev)
+		uknetdev_tx_flush_pending();
+#endif
+	for (;;) {
+		ret = defer ? uk_netdev_tx_one_deferred(dev, 0, nb) :
+			uk_netdev_tx_one(dev, 0, nb);
+		if (!uk_netdev_status_notready(ret))
+			break;
+#if CONFIG_LWIP_THREADS && LWIP_TCPIP_CORE_LOCKING
+		if (defer) {
+			/* An earlier owner may still need a kick. */
+			uk_netdev_tx_flush(dev, 0);
+			pending_tx = NULL;
+		}
+#endif
+	}
+#if CONFIG_LWIP_THREADS && LWIP_TCPIP_CORE_LOCKING
+	if (defer && uk_netdev_status_successful(ret))
+		pending_tx = dev;
+#endif
 	if (unlikely(ret < 0)) {
 		LWIP_DEBUGF(NETIF_DEBUG,
 			    ("%s: %c%c%u: Failed to send %"PRIu16" bytes\n",
@@ -197,6 +272,79 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 	return ERR_OK;
 }
 
+#if CONFIG_LWIP_UKNETDEV_RX_CSUM
+static int uknetdev_rx_complete_csum(struct pbuf *p, const struct uk_netbuf *nb)
+{
+	unsigned int field = (unsigned int)nb->csum_start + nb->csum_offset;
+	const struct eth_hdr *eth = p->payload;
+	unsigned int frame_len = p->tot_len;
+	struct pbuf *part, tail;
+	u16_t offset, checksum;
+
+	if (p->len >= SIZEOF_ETH_HDR + IP_HLEN &&
+	    eth->type == PP_HTONS(ETHTYPE_IP)) {
+		const struct ip_hdr *ip = (const struct ip_hdr *)
+			((const char *)p->payload + SIZEOF_ETH_HDR);
+		u16_t ip_len = lwip_ntohs(IPH_LEN(ip));
+		u16_t header_len = IPH_HL_BYTES(ip);
+
+		if (IPH_V(ip) != 4 || header_len < IP_HLEN ||
+		    ip_len < header_len || SIZEOF_ETH_HDR + ip_len > p->tot_len)
+			return -EINVAL;
+		frame_len = SIZEOF_ETH_HDR + ip_len;
+	}
+
+	if (nb->csum_start < SIZEOF_ETH_HDR || field + sizeof(checksum) > frame_len)
+		return -EINVAL;
+
+	/* Drop Ethernet padding before completing the transport checksum. */
+	if (frame_len < p->tot_len)
+		pbuf_realloc(p, frame_len);
+
+	part = pbuf_skip(p, nb->csum_start, &offset);
+	if (!part)
+		return -EINVAL;
+
+	tail = *part;
+	tail.payload = (char *)tail.payload + offset;
+	tail.len -= offset;
+	tail.tot_len -= offset;
+	checksum = inet_chksum_pbuf(&tail);
+	if (!checksum)
+		checksum = 0xffff;
+	return pbuf_take_at(p, &checksum, sizeof(checksum), field) == ERR_OK ? 0 :
+	       -EINVAL;
+}
+
+static void uknetdev_rx_tcp_csum_flag(struct pbuf *p, const struct uk_netbuf *nb)
+{
+	const struct eth_hdr *eth = p->payload;
+	const struct ip_hdr *ip;
+	u16_t ip_length, header_length;
+
+	if (p->len < SIZEOF_ETH_HDR + IP_HLEN ||
+	    eth->type != PP_HTONS(ETHTYPE_IP))
+		return;
+
+	ip = (const struct ip_hdr *)((const char *)p->payload + SIZEOF_ETH_HDR);
+	header_length = IPH_HL_BYTES(ip);
+	ip_length = lwip_ntohs(IPH_LEN(ip));
+	if (IPH_V(ip) != 4 || IPH_PROTO(ip) != IP_PROTO_TCP ||
+	    (IPH_OFFSET(ip) & PP_HTONS(IP_OFFMASK | IP_MF)) ||
+	    header_length < IP_HLEN || ip_length < header_length + TCP_HLEN ||
+	    SIZEOF_ETH_HDR + ip_length > p->tot_len)
+		return;
+
+	if ((nb->flags & UK_NETBUF_F_PARTIAL_CSUM) &&
+	    (p->tot_len != SIZEOF_ETH_HDR + ip_length ||
+	     nb->csum_start != SIZEOF_ETH_HDR + header_length ||
+	     nb->csum_offset != offsetof(struct tcp_hdr, chksum)))
+		return;
+
+	p->flags |= PBUF_FLAG_RX_TCP_CSUM_VALID;
+}
+#endif /* CONFIG_LWIP_UKNETDEV_RX_CSUM */
+
 static void uknetdev_input(struct uk_netdev *dev,
 			   uint16_t queue_id __unused, void *argp)
 {
@@ -205,10 +353,16 @@ static void uknetdev_input(struct uk_netdev *dev,
 	struct pbuf *p, *pi;
 	err_t err;
 	int ret;
+#if CONFIG_LWIP_UKNETDEV_RX_CSUM
+	const struct lwip_netdev_data *data;
+#endif /* CONFIG_LWIP_UKNETDEV_RX_CSUM */
 
 	UK_ASSERT(dev);
 	UK_ASSERT(nf);
 	UK_ASSERT(nf->input);
+#if CONFIG_LWIP_UKNETDEV_RX_CSUM
+	data = (const struct lwip_netdev_data *)dev->scratch_pad;
+#endif /* CONFIG_LWIP_UKNETDEV_RX_CSUM */
 
 	LWIP_DEBUGF(NETIF_DEBUG, ("%s: %c%c%u: Poll receive queue...\n",
 				  __func__, nf->name[0], nf->name[1], nf->num));
@@ -260,6 +414,17 @@ static void uknetdev_input(struct uk_netdev *dev,
 			pbuf_cat(p, pi);
 			nbi = nbi->next;
 		}
+#if CONFIG_LWIP_UKNETDEV_RX_CSUM
+		if ((data->dev_info.features & UK_NETDEV_F_RX_CSUM) &&
+		    (nb->flags & (UK_NETBUF_F_PARTIAL_CSUM | UK_NETBUF_F_DATA_VALID))) {
+			if ((nb->flags & UK_NETBUF_F_PARTIAL_CSUM) &&
+			    uknetdev_rx_complete_csum(p, nb)) {
+				pbuf_free(p);
+				continue;
+			}
+			uknetdev_rx_tcp_csum_flag(p, nb);
+		}
+#endif /* CONFIG_LWIP_UKNETDEV_RX_CSUM */
 		err = nf->input(p, nf);
 		if (unlikely(err != ERR_OK)) {
 #if CONFIG_LWIP_THREADS && CONFIG_LIBUKNETDEV_DISPATCHERTHREADS
@@ -585,6 +750,10 @@ err_t uknetdev_init(struct netif *nf)
 	netif_set_flags(nf, (NETIF_FLAG_BROADCAST
 			     | NETIF_FLAG_ETHARP
 			     | NETIF_FLAG_LINK_UP));
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM && !ETHARP_SUPPORT_VLAN
+	if (uk_netdev_partial_csum_supported(lwip_data->dev_info.features))
+		netif_set_flags(nf, NETIF_FLAG_TX_TCP_CSUM);
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM && !ETHARP_SUPPORT_VLAN */
 	LWIP_DEBUGF(NETIF_DEBUG,
 		    ("%s: %c%c%u: flags: %"PRIx8"\n",
 		     __func__, nf->name[0], nf->name[1], nf->num, nf->flags));
@@ -608,6 +777,10 @@ err_t uknetdev_init(struct netif *nf)
 				     | NETIF_CHECKSUM_GEN_TCP
 				     | NETIF_CHECKSUM_GEN_ICMP
 				     | NETIF_CHECKSUM_GEN_ICMP6));
+#if CONFIG_LWIP_UKNETDEV_RX_CSUM
+	if (lwip_data->dev_info.features & UK_NETDEV_F_RX_CSUM)
+		nf->chksum_flags |= NETIF_CHECKSUM_CHECK_IP | NETIF_CHECKSUM_CHECK_TCP;
+#endif /* CONFIG_LWIP_UKNETDEV_RX_CSUM */
 	LWIP_DEBUGF(NETIF_DEBUG,
 		    ("%s: %c%c%u: chksum_flags: %"PRIx16"\n",
 		     __func__, nf->name[0], nf->name[1], nf->num,

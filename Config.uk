@@ -70,6 +70,20 @@ config LWIP_UKNETDEV
 		driver does not support receive interrupts the network
 		interfaces have to be polled manually (uknetdev_poll()).
 
+config LWIP_UKNETDEV_TX_CSUM
+	bool "Offload IPv4 TCP transmit checksums"
+	depends on LWIP_UKNETDEV && LWIP_IPV4 && LWIP_TCP
+	help
+	  Let capable network devices complete IPv4 TCP checksums for
+	  packets that fit the interface MTU.
+
+config LWIP_UKNETDEV_RX_CSUM
+	bool "Use receive checksum metadata for IPv4 TCP"
+	depends on LWIP_UKNETDEV && LWIP_IPV4 && LWIP_TCP
+	help
+	  Use device-validated TCP checksums when available and complete
+	  partial checksums before passing the packet to the stack.
+
 if LWIP_UKNETDEV
 config LWIP_UKNETDEV_POLLONLY
        depends on LWIP_THREADS
@@ -127,6 +141,13 @@ config LWIP_THREADS
 	help
 		Creates a core thread for the stack.
 endchoice
+
+config LWIP_CORE_ADAPTIVE_SPIN
+	bool "Adaptive spinning on the TCPIP core mutex"
+	depends on LWIP_THREADS && HAVE_SMP
+	help
+	  Briefly spin for a TCPIP core-lock owner running on another CPU
+	  before sleeping on the mutex wait queue.
 
 choice
     prompt "Stack input mailbox size"
@@ -324,6 +345,8 @@ menuconfig LWIP_SOCKET
 	depends on LWIP_THREADS && (LWIP_UDP || LWIP_TCP)
 	bool "Socket API"
 	select LIBPOSIX_SOCKET
+	select LIBPOSIX_SOCKET_POLLED
+	select LIBUKFILE_FINALIZERS
 	default y
 
 if LWIP_SOCKET

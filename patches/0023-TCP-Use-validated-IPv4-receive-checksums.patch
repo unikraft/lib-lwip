@@ -1,0 +1,17 @@
+--- a/src/include/lwip/pbuf.h
++++ b/src/include/lwip/pbuf.h
+@@ -186,2 +186,6 @@
+ #define PBUF_FLAG_TX_TCP_CSUM 0x40U
++#endif
++#if CONFIG_LWIP_UKNETDEV_RX_CSUM
++/** The receive device has provided a valid IPv4 TCP checksum. */
++#define PBUF_FLAG_RX_TCP_CSUM_VALID 0x80U
+ #endif
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -159,2 +159,5 @@
+ #if CHECKSUM_CHECK_TCP
++#if CONFIG_LWIP_UKNETDEV_RX_CSUM
++  if (!(p->flags & PBUF_FLAG_RX_TCP_CSUM_VALID))
++#endif
+   IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_CHECK_TCP) {
