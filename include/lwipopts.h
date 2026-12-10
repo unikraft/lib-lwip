@@ -151,6 +151,12 @@ void sys_free(void *ptr);
 #define LWIP_UDP 0
 #endif
 
+#if CONFIG_LWIP_NETBUF_RECVINFO
+#define LWIP_NETBUF_RECVINFO 1
+#else
+#define LWIP_NETBUF_RECVINFO 0
+#endif
+
 /**
  * TCP options
  */
