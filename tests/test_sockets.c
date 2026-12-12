@@ -140,6 +140,54 @@ UK_TESTCASE(lwip_sockets, tcp_user_timeout)
 	close(fd);
 }
 
+/* Reconnect from the same port while the server side is in TIME_WAIT. */
+UK_TESTCASE(lwip_sockets, reuse_time_wait_tuple)
+{
+	struct sockaddr_in to = {
+		.sin_family = AF_INET,
+		.sin_port = htons(TEST_PORT + 12),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	struct sockaddr_in from = to;
+	struct pollfd idle = { .fd = -1 };
+	int lfd, cli, srv, rc, i;
+	char byte;
+
+	from.sin_port = htons(TEST_PORT + 13);
+	lfd = socket(AF_INET, SOCK_STREAM, 0);
+	UK_TEST_ASSERT(lfd >= 0);
+	UK_TEST_ASSERT(bind(lfd, (struct sockaddr *)&to, sizeof(to)) == 0);
+	UK_TEST_ASSERT(listen(lfd, 1) == 0);
+
+	for (i = 0; i < 2; i++) {
+		cli = socket(AF_INET, SOCK_STREAM, 0);
+		UK_TEST_ASSERT(cli >= 0);
+		UK_TEST_ASSERT(bind(cli, (struct sockaddr *)&from,
+				    sizeof(from)) == 0);
+		rc = connect(cli, (struct sockaddr *)&to, sizeof(to));
+		UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+		if (rc) {
+			close(cli);
+			break;
+		}
+		srv = accept(lfd, NULL, NULL);
+		UK_TEST_ASSERT(srv >= 0);
+
+		/* Initial sequence numbers advance with the slow timer. */
+		if (i == 0)
+			poll(&idle, 1, 1600);
+
+		/* The side that closes first keeps the TIME_WAIT state. */
+		close(srv);
+		UK_TEST_EXPECT_SNUM_EQ(read(cli, &byte, 1), 0);
+		close(cli);
+
+		/* Let the last segments of the client side arrive. */
+		poll(&idle, 1, 200);
+	}
+	close(lfd);
+}
+
 /* Avoid a two-minute boot delay with the default MSL. */
 #if CONFIG_LWIP_TCP_MSL <= 5000
 UK_TESTCASE(lwip_sockets, close_after_time_wait)
