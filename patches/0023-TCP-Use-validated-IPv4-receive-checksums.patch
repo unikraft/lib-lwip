@@ -1,0 +1,29 @@
+diff --git a/src/core/tcp_in.c b/src/core/tcp_in.c
+index a113e1d..f75a37d 100644
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -157,6 +157,9 @@ tcp_input(struct pbuf *p, struct netif *inp)
+   }
+
+ #if CHECKSUM_CHECK_TCP
++#if CONFIG_LWIP_UKNETDEV_RX_CSUM
++  if (!(p->flags & PBUF_FLAG_RX_TCP_CSUM_VALID))
++#endif
+   IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_CHECK_TCP) {
+     /* Verify TCP checksum. */
+     u16_t chksum = ip_chksum_pseudo(p, IP_PROTO_TCP, p->tot_len,
+diff --git a/src/include/lwip/pbuf.h b/src/include/lwip/pbuf.h
+index 4c4393d..5a019c9 100644
+--- a/src/include/lwip/pbuf.h
++++ b/src/include/lwip/pbuf.h
+@@ -185,6 +185,10 @@ typedef enum {
+ /** The TCP checksum contains only the IPv4 pseudo-header sum. */
+ #define PBUF_FLAG_TX_TCP_CSUM 0x40U
+ #endif
++#if CONFIG_LWIP_UKNETDEV_RX_CSUM
++/** The receive device has provided a valid IPv4 TCP checksum. */
++#define PBUF_FLAG_RX_TCP_CSUM_VALID 0x80U
++#endif
+
+ /** Main packet buffer struct */
+ struct pbuf {
