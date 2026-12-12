@@ -32,8 +32,13 @@
 #include <uk/mutex.h>
 #include <uk/arch/time.h>
 #include <lwip/sys.h>
+#include <lwip/tcpip.h>
 
 #include <uk/essentials.h>
+
+#if CONFIG_LWIP_UKNETDEV && LWIP_TCPIP_CORE_LOCKING
+#include "tx_notify.h"
+#endif
 
 /**
  * Initializes a new semaphore. The "count" argument specifies
@@ -64,10 +69,22 @@ void sys_mutex_free(sys_mutex_t *mtx)
 void sys_mutex_lock(sys_mutex_t *mtx)
 {
 	uk_mutex_lock(&mtx->mtx);
+#if CONFIG_LWIP_UKNETDEV && LWIP_TCPIP_CORE_LOCKING
+	if (mtx == &lock_tcpip_core)
+		uknetdev_defer_notify = 1;
+#endif
 }
 
 /* Signals on mutex. */
 void sys_mutex_unlock(sys_mutex_t *mtx)
 {
+#if CONFIG_LWIP_UKNETDEV && LWIP_TCPIP_CORE_LOCKING
+	if (mtx == &lock_tcpip_core) {
+		uknetdev_defer_notify = 0;
+		uk_mutex_unlock(&mtx->mtx);
+		uknetdev_tx_flush_pending();
+		return;
+	}
+#endif
 	uk_mutex_unlock(&mtx->mtx);
 }
