@@ -4,11 +4,21 @@
  * You may not use this file except in compliance with the License.
  */
 
+/* netinet/tcp.h uses the BSD types from sys/types.h. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include <errno.h>
+#include <sys/types.h>
 #include <poll.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 
 #include <uk/test.h>
@@ -102,6 +112,32 @@ UK_TESTCASE(lwip_sockets, reset_socket_reports_err_and_hup)
 	UK_TEST_EXPECT(p.revents & POLLIN);
 
 	close(srv);
+}
+
+UK_TESTCASE(lwip_sockets, tcp_user_timeout)
+{
+	int fd, timeout = -1;
+	socklen_t len = sizeof(timeout);
+
+	fd = socket(AF_INET, SOCK_STREAM, 0);
+	UK_TEST_EXPECT(fd >= 0);
+	if (fd < 0)
+		return;
+	UK_TEST_EXPECT_SNUM_EQ(getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT,
+					  &timeout, &len), 0);
+	UK_TEST_EXPECT_SNUM_EQ(timeout, 0);
+	timeout = 15000;
+	UK_TEST_EXPECT_SNUM_EQ(setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT,
+					  &timeout, sizeof(timeout)), 0);
+	timeout = -1;
+	UK_TEST_EXPECT(setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT,
+				  &timeout, sizeof(timeout)) < 0 &&
+		       errno == EINVAL);
+	UK_TEST_EXPECT_SNUM_EQ(getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT,
+					  &timeout, &len), 0);
+	UK_TEST_EXPECT_SNUM_EQ(len, sizeof(timeout));
+	UK_TEST_EXPECT_SNUM_EQ(timeout, 15000);
+	close(fd);
 }
 
 uk_testsuite_register(lwip_sockets, NULL);
