@@ -140,4 +140,49 @@ UK_TESTCASE(lwip_sockets, tcp_user_timeout)
 	close(fd);
 }
 
+/* Avoid a two-minute boot delay with the default MSL. */
+#if CONFIG_LWIP_TCP_MSL <= 5000
+UK_TESTCASE(lwip_sockets, close_after_time_wait)
+{
+	struct pollfd idle = { .fd = -1 };
+	struct sockaddr_in peer;
+	socklen_t len = sizeof(peer);
+	int cli = -1, srv = -1, next_cli = -1, next_srv = -1;
+	char byte;
+	int ret = -1;
+
+	if (test_connect(TEST_PORT + 3, &cli, &srv) ||
+	    shutdown(cli, SHUT_WR) || read(srv, &byte, 1) != 0)
+		goto out;
+	close(srv);
+	srv = -1;
+	/* Leave the read side open until two ticks past expiry. */
+	if (poll(&idle, 1, 2 * CONFIG_LWIP_TCP_MSL + 1000) != 0)
+		goto out;
+	/* The PCB is gone, so the socket must not report a peer. */
+	if (getpeername(cli, (struct sockaddr *)&peer, &len) != -1 ||
+	    errno != ENOTCONN)
+		goto out;
+	if (test_connect(TEST_PORT + 4, &next_cli, &next_srv))
+		goto out;
+	if (close(cli))
+		goto out;
+	cli = -1;
+	if (write(next_cli, "x", 1) == 1 && read(next_srv, &byte, 1) == 1 &&
+	    byte == 'x')
+		ret = 0;
+out:
+	UK_TEST_EXPECT_SNUM_EQ(ret, 0);
+	if (srv >= 0)
+		close(srv);
+	if (cli >= 0)
+		close(cli);
+	if (next_srv >= 0)
+		close(next_srv);
+	if (next_cli >= 0)
+		close(next_cli);
+}
+
+#endif /* CONFIG_LWIP_TCP_MSL <= 5000 */
+
 uk_testsuite_register(lwip_sockets, NULL);
