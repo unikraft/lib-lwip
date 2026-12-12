@@ -32,6 +32,7 @@
  */
 
 #include <uk/config.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -51,6 +52,12 @@
 #include "lwip/ethip6.h"
 #include "netif/etharp.h"
 #include "netif/ethernet.h"
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+#include "lwip/prot/ethernet.h"
+#include "lwip/prot/ip.h"
+#include "lwip/prot/ip4.h"
+#include "lwip/prot/tcp.h"
+#endif
 #include <uk/atomic.h>
 
 #include <uk/essentials.h>
@@ -130,6 +137,30 @@ static uint16_t netif_alloc_rxpkts(void *argp, struct uk_netbuf *nb[],
 	return i;
 }
 
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+static int uknetdev_tx_tcp_checksum(struct uk_netbuf *nb)
+{
+	const struct eth_hdr *eth = nb->data;
+	const struct ip_hdr *ip;
+	__u16 start;
+
+	if (nb->len < SIZEOF_ETH_HDR + IP_HLEN ||
+	    eth->type != PP_HTONS(ETHTYPE_IP))
+		return -EINVAL;
+
+	ip = (const struct ip_hdr *)((const char *)nb->data + SIZEOF_ETH_HDR);
+	start = SIZEOF_ETH_HDR + IPH_HL_BYTES(ip);
+	if (IPH_V(ip) != 4 || IPH_HL_BYTES(ip) < IP_HLEN ||
+	    IPH_PROTO(ip) != IP_PROTO_TCP || start + TCP_HLEN > nb->len)
+		return -EINVAL;
+
+	nb->csum_start = start;
+	nb->csum_offset = offsetof(struct tcp_hdr, chksum);
+	nb->flags |= UK_NETBUF_F_PARTIAL_CSUM | UK_NETBUF_F_DATA_VALID;
+	return 0;
+}
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM */
+
 static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 {
 	struct uk_netdev *dev;
@@ -173,6 +204,14 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 		wpos += q->len;
 	}
 	nb->len = p->tot_len;
+
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+	if ((p->flags & PBUF_FLAG_TX_TCP_CSUM) &&
+	    uknetdev_tx_tcp_checksum(nb)) {
+		uk_netbuf_free_single(nb);
+		return ERR_IF;
+	}
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM */
 
 	/* Transmit packet */
 	do {
@@ -585,6 +624,10 @@ err_t uknetdev_init(struct netif *nf)
 	netif_set_flags(nf, (NETIF_FLAG_BROADCAST
 			     | NETIF_FLAG_ETHARP
 			     | NETIF_FLAG_LINK_UP));
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM && !ETHARP_SUPPORT_VLAN
+	if (uk_netdev_partial_csum_supported(lwip_data->dev_info.features))
+		netif_set_flags(nf, NETIF_FLAG_TX_TCP_CSUM);
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM && !ETHARP_SUPPORT_VLAN */
 	LWIP_DEBUGF(NETIF_DEBUG,
 		    ("%s: %c%c%u: flags: %"PRIx8"\n",
 		     __func__, nf->name[0], nf->name[1], nf->num, nf->flags));
