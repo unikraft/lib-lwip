@@ -319,6 +319,7 @@ endif # LWIP_DHCP
 
 menuconfig LWIP_DNS
 	bool "DNS Resolver"
+	depends on LWIP_UDP
 	default y
 
 if LWIP_DNS
