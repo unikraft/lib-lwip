@@ -161,6 +161,24 @@ config LWIP_STACKTHREAD_MBOX_SIZE
     default 1024 if LWIP_STACKTHREAD_MBOX_SIZE_1024
     default 2048 if LWIP_STACKTHREAD_MBOX_SIZE_2048
 
+config LWIP_UDP_RECVMBOX_FACTOR
+	int "UDP Netconn receive mailbox factor"
+	depends on LWIP_THREADS && LWIP_UDP
+	range 1 5
+	default 2
+	help
+		Each UDP Netconn receive mailbox has this many times the
+		capacity of the stack input mailbox.
+
+config LWIP_TCP_RECVMBOX_FACTOR
+	int "TCP Netconn receive mailbox factor"
+	depends on LWIP_THREADS && LWIP_TCP
+	range 1 5
+	default 2
+	help
+		Each TCP Netconn receive mailbox has this many times the
+		capacity of the stack input mailbox.
+
 choice
 	prompt "Memory allocation mode"
 	default LWIP_HEAP
@@ -338,24 +356,6 @@ menuconfig LWIP_SOCKET
 	default y
 
 if LWIP_SOCKET
-	config LWIP_UDP_RECVMBOX_FACTOR
-		int "Factor for UDP recvmbox"
-		depends on LWIP_UDP
-		range 1 5
-		default 2
-		help
-			How many times should the UDP recvmbox be bigger than the LWIP stackthread mbox size.
-			Default 2, maximum 5.
-
-	config LWIP_TCP_RECVMBOX_FACTOR
-		int "Factor for TCP recvmbox"
-		depends on LWIP_TCP
-		range 1 5
-		default 2
-		help
-			How many times should the TCP recvmbox be bigger than the LWIP stackthread mbox size.
-			Default 2, maximum 5.
-
 	config LWIP_TEST
 		bool "Enable unit tests"
 		depends on LWIP_TCP && LWIP_LOOPIF && LWIP_IPV4
