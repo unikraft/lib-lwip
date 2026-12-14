@@ -1,0 +1,70 @@
+diff --git a/src/api/api_msg.c b/src/api/api_msg.c
+index 3953102..41da360 100644
+--- a/src/api/api_msg.c
++++ b/src/api/api_msg.c
+@@ -188,6 +188,9 @@ recv_raw(void *arg, struct raw_pcb *pcb, struct pbuf *p,
+       buf->ptr = q;
+       ip_addr_copy(buf->addr, *ip_current_src_addr());
+       buf->port = pcb->protocol;
++#if LWIP_NETBUF_RECVINFO
++      buf->flags = 0;
++#endif
+ 
+       len = q->tot_len;
+       if (sys_mbox_trypost(&conn->recvmbox, buf) != ERR_OK) {
+@@ -258,12 +261,29 @@ recv_udp(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+     ip_addr_set(&buf->addr, addr);
+     buf->port = port;
+ #if LWIP_NETBUF_RECVINFO
++    buf->flags = 0;
+     if (conn->flags & NETCONN_FLAG_PKTINFO) {
+       /* get the UDP header - always in the first pbuf, ensured by udp_input */
+       const struct udp_hdr *udphdr = (const struct udp_hdr *)ip_next_header_ptr();
+       buf->flags = NETBUF_FLAG_DESTADDR;
+       ip_addr_set(&buf->toaddr, ip_current_dest_addr());
+       buf->toport_chksum = udphdr->dest;
++#if LWIP_IPV4
++      if (IP_IS_V4(&buf->toaddr)) {
++        const ip4_addr_t *local = ip4_current_dest_addr();
++
++        /* Multicast and broadcast addresses cannot be used as reply sources. */
++        if (ip4_addr_ismulticast(local) ||
++            ip4_addr_isbroadcast(local, ip_current_netif())) {
++          const struct netif *reply_netif = ip4_route(ip4_current_src_addr());
++          if (reply_netif == NULL) {
++            reply_netif = ip_current_input_netif();
++          }
++          local = netif_ip4_addr(reply_netif);
++        }
++        ip4_addr_copy(buf->pktinfo_local_ip4, *local);
++      }
++#endif /* LWIP_IPV4 */
+     }
+ #endif /* LWIP_NETBUF_RECVINFO */
+   }
+diff --git a/src/api/sockets.c b/src/api/sockets.c
+index 326def2..99954ea 100644
+--- a/src/api/sockets.c
++++ b/src/api/sockets.c
+@@ -1176,6 +1176,7 @@ lwip_recvfrom_udp_raw(struct lwip_sock *sock, int flags, struct msghdr *msg, u16
+           chdr->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+           pkti->ipi_ifindex = buf->p->if_idx;
+           inet_addr_from_ip4addr(&pkti->ipi_addr, ip_2_ip4(netbuf_destaddr(buf)));
++          inet_addr_from_ip4addr(&pkti->ipi_spec_dst, &buf->pktinfo_local_ip4);
+           msg->msg_controllen = CMSG_SPACE(sizeof(struct in_pktinfo));
+           wrote_msg = 1;
+         } else {
+diff --git a/src/include/lwip/netbuf.h b/src/include/lwip/netbuf.h
+index 42a911b..c54e08c 100644
+--- a/src/include/lwip/netbuf.h
++++ b/src/include/lwip/netbuf.h
+@@ -66,6 +66,9 @@ struct netbuf {
+   u16_t toport_chksum;
+ #if LWIP_NETBUF_RECVINFO
+   ip_addr_t toaddr;
++#if LWIP_IPV4
++  ip4_addr_t pktinfo_local_ip4;
++#endif /* LWIP_IPV4 */
+ #endif /* LWIP_NETBUF_RECVINFO */
+ #endif /* LWIP_NETBUF_RECVINFO || LWIP_CHECKSUM_ON_COPY */
+ };

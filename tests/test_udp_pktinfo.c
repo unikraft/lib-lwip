@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -15,16 +16,23 @@
 #include <uk/config.h>
 #include <uk/test.h>
 
-UK_TESTCASE(lwip_udp_pktinfo, receive_packet_info)
+#if CONFIG_LWIP_NETBUF_RECVINFO
+#include <lwip/ip4.h>
+#include <lwip/netif.h>
+#include <lwip/tcpip.h>
+#endif
+
+static int receive_packet_info(in_addr_t destination, bool broadcast,
+			       struct in_pktinfo *info)
 {
 	struct sockaddr_in addr = {
 		.sin_family = AF_INET,
-		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+		.sin_addr.s_addr = broadcast ? htonl(INADDR_ANY) : destination,
 	};
 	union {
 		struct cmsghdr align;
 		char data[CMSG_SPACE(sizeof(struct in_pktinfo))];
-	} control = {0};
+	} control;
 	char tx = 'x', rx = 0;
 	struct iovec iov = { .iov_base = &rx, .iov_len = sizeof(rx) };
 	struct msghdr msg = {
@@ -35,88 +43,149 @@ UK_TESTCASE(lwip_udp_pktinfo, receive_packet_info)
 	};
 #if CONFIG_LWIP_NETBUF_RECVINFO
 	struct cmsghdr *cmsg;
-	struct in_pktinfo info;
-#else
-	int opt_errno;
 #endif
 	socklen_t addrlen = sizeof(addr);
 	struct pollfd p;
 	int opt = 1;
-	int rfd, sfd, ret;
-	ssize_t n;
+	int rfd, sfd, ret, result = -1;
 
+	memset(control.data, 0x5a, sizeof(control.data));
 	rfd = socket(AF_INET, SOCK_DGRAM, 0);
-	UK_TEST_EXPECT(rfd >= 0);
 	if (rfd < 0)
-		return;
+		return result;
 	sfd = socket(AF_INET, SOCK_DGRAM, 0);
-	UK_TEST_EXPECT(sfd >= 0);
 	if (sfd < 0)
 		goto out;
 
 	errno = 0;
 	ret = setsockopt(rfd, IPPROTO_IP, IP_PKTINFO, &opt, sizeof(opt));
 #if CONFIG_LWIP_NETBUF_RECVINFO
-	UK_TEST_EXPECT_SNUM_EQ(ret, 0);
 	if (ret)
 		goto out;
 #else
-	opt_errno = errno;
-	UK_TEST_EXPECT_SNUM_EQ(ret, -1);
-	UK_TEST_EXPECT_SNUM_EQ(opt_errno, ENOPROTOOPT);
+	if (ret != -1 || errno != ENOPROTOOPT)
+		goto out;
 #endif
-	ret = bind(rfd, (struct sockaddr *)&addr, sizeof(addr));
-	UK_TEST_EXPECT_SNUM_EQ(ret, 0);
-	if (ret)
+	if (bind(rfd, (struct sockaddr *)&addr, sizeof(addr)) ||
+	    getsockname(rfd, (struct sockaddr *)&addr, &addrlen))
 		goto out;
-	ret = getsockname(rfd, (struct sockaddr *)&addr, &addrlen);
-	UK_TEST_EXPECT_SNUM_EQ(ret, 0);
-	if (ret)
+	if (broadcast && setsockopt(sfd, SOL_SOCKET, SO_BROADCAST, &opt,
+				    sizeof(opt)))
 		goto out;
-	n = sendto(sfd, &tx, sizeof(tx), 0, (struct sockaddr *)&addr,
-		   sizeof(addr));
-	UK_TEST_EXPECT_SNUM_EQ(n, sizeof(tx));
-	if (n != sizeof(tx))
+
+	addr.sin_addr.s_addr = destination;
+	if (sendto(sfd, &tx, sizeof(tx), 0, (struct sockaddr *)&addr,
+		   sizeof(addr)) != sizeof(tx))
 		goto out;
 	p = (struct pollfd){ .fd = rfd, .events = POLLIN };
-	ret = poll(&p, 1, 1000);
-	UK_TEST_EXPECT_SNUM_EQ(ret, 1);
-	if (ret != 1)
+	if (poll(&p, 1, 1000) != 1 || !(p.revents & POLLIN))
 		goto out;
-	UK_TEST_EXPECT(p.revents & POLLIN);
-	if (!(p.revents & POLLIN))
+	if (recvmsg(rfd, &msg, MSG_DONTWAIT) != sizeof(rx) || rx != tx ||
+	    (msg.msg_flags & MSG_CTRUNC))
 		goto out;
-	n = recvmsg(rfd, &msg, MSG_DONTWAIT);
-	UK_TEST_EXPECT_SNUM_EQ(n, sizeof(rx));
-	if (n != sizeof(rx))
-		goto out;
-	UK_TEST_EXPECT_SNUM_EQ(rx, tx);
-	UK_TEST_EXPECT(!(msg.msg_flags & MSG_CTRUNC));
 
 #if CONFIG_LWIP_NETBUF_RECVINFO
-	UK_TEST_EXPECT_SNUM_EQ(msg.msg_controllen, CMSG_SPACE(sizeof(info)));
-	if (msg.msg_controllen != CMSG_SPACE(sizeof(info)))
+	if (msg.msg_controllen != CMSG_SPACE(sizeof(*info)))
 		goto out;
 	cmsg = CMSG_FIRSTHDR(&msg);
-	UK_TEST_EXPECT_NOT_NULL(cmsg);
-	if (!cmsg)
+	if (!cmsg || cmsg->cmsg_level != IPPROTO_IP ||
+	    cmsg->cmsg_type != IP_PKTINFO ||
+	    cmsg->cmsg_len != CMSG_LEN(sizeof(*info)))
 		goto out;
-	UK_TEST_EXPECT_SNUM_EQ(cmsg->cmsg_level, IPPROTO_IP);
-	UK_TEST_EXPECT_SNUM_EQ(cmsg->cmsg_type, IP_PKTINFO);
-	UK_TEST_EXPECT_SNUM_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(info)));
-	if (cmsg->cmsg_len != CMSG_LEN(sizeof(info)))
-		goto out;
-	memcpy(&info, CMSG_DATA(cmsg), sizeof(info));
-	UK_TEST_EXPECT(info.ipi_addr.s_addr == addr.sin_addr.s_addr);
-	UK_TEST_EXPECT(info.ipi_ifindex > 0);
+	memcpy(info, CMSG_DATA(cmsg), sizeof(*info));
 #else
-	UK_TEST_EXPECT(msg.msg_controllen == 0);
-	UK_TEST_EXPECT(!CMSG_FIRSTHDR(&msg));
+	(void)info;
+	if (msg.msg_controllen || CMSG_FIRSTHDR(&msg))
+		goto out;
 #endif
+	result = 0;
 out:
 	if (sfd >= 0)
 		close(sfd);
 	close(rfd);
+	return result;
 }
+
+UK_TESTCASE(lwip_udp_pktinfo, receive_packet_info)
+{
+	in_addr_t loopback = htonl(INADDR_LOOPBACK);
+	struct in_pktinfo info;
+	int ret;
+
+	ret = receive_packet_info(loopback, false, &info);
+	UK_TEST_EXPECT_SNUM_EQ(ret, 0);
+#if CONFIG_LWIP_NETBUF_RECVINFO
+	if (ret)
+		return;
+	UK_TEST_EXPECT(info.ipi_addr.s_addr == loopback);
+	UK_TEST_EXPECT(info.ipi_spec_dst.s_addr == loopback);
+	UK_TEST_EXPECT(info.ipi_ifindex > 0);
+#endif
+}
+
+#if CONFIG_LWIP_NETBUF_RECVINFO && LWIP_TCPIP_CORE_LOCKING
+/* Reflect regular IPv4 output into the test interface without a real NIC. */
+static err_t pktinfo_reflect_output(struct netif *netif, struct pbuf *packet,
+				    const ip4_addr_t *destination)
+{
+	struct pbuf *copy;
+
+	(void)destination;
+	copy = pbuf_clone(PBUF_RAW, PBUF_RAM, packet);
+	if (!copy)
+		return ERR_MEM;
+	copy->if_idx = netif_get_index(netif);
+	return netif->input(copy, netif);
+}
+
+static err_t pktinfo_test_netif_init(struct netif *netif)
+{
+	netif->name[0] = 'p';
+	netif->name[1] = 'i';
+	netif->flags = NETIF_FLAG_BROADCAST;
+	netif->output = pktinfo_reflect_output;
+	netif->mtu = 1500;
+	return ERR_OK;
+}
+
+UK_TESTCASE(lwip_udp_pktinfo, receive_broadcast_packet_info)
+{
+	struct netif netif = {0};
+	struct netif *added;
+	ip4_addr_t local, netmask, broadcast;
+	struct in_pktinfo info;
+	int ret;
+
+	IP4_ADDR(&local, 192, 0, 2, 1);
+	IP4_ADDR(&netmask, 255, 255, 255, 0);
+	IP4_ADDR(&broadcast, 192, 0, 2, 255);
+	LOCK_TCPIP_CORE();
+	added = netif_add(&netif, &local, &netmask, NULL, NULL,
+			  pktinfo_test_netif_init, ip4_input);
+	if (added) {
+		netif_set_link_up(added);
+		netif_set_up(added);
+	}
+	UNLOCK_TCPIP_CORE();
+	UK_TEST_EXPECT_NOT_NULL(added);
+	if (!added)
+		return;
+
+	ret = receive_packet_info(ip4_addr_get_u32(&broadcast), true, &info);
+	UK_TEST_EXPECT_SNUM_EQ(ret, 0);
+	if (!ret) {
+		UK_TEST_EXPECT(info.ipi_addr.s_addr ==
+			       ip4_addr_get_u32(&broadcast));
+		UK_TEST_EXPECT(info.ipi_spec_dst.s_addr ==
+			       ip4_addr_get_u32(&local));
+		UK_TEST_EXPECT_SNUM_EQ(info.ipi_ifindex,
+				       netif_get_index(added));
+	}
+
+	LOCK_TCPIP_CORE();
+	netif_remove(added);
+	UNLOCK_TCPIP_CORE();
+}
+#endif
 
 uk_testsuite_register(lwip_udp_pktinfo, NULL);
