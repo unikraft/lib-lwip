@@ -22,8 +22,8 @@
 #include <lwip/tcpip.h>
 #endif
 
-static int receive_packet_info(in_addr_t destination, bool broadcast,
-			       struct in_pktinfo *info)
+static const char *receive_packet_info(in_addr_t destination, bool broadcast,
+				       struct in_pktinfo *info)
 {
 	struct sockaddr_in addr = {
 		.sin_family = AF_INET,
@@ -47,16 +47,19 @@ static int receive_packet_info(in_addr_t destination, bool broadcast,
 	socklen_t addrlen = sizeof(addr);
 	struct pollfd p;
 	int opt = 1;
-	int rfd, sfd, ret, result = -1;
+	const char *failure;
+	int rfd, sfd, ret;
 
 	memset(control.data, 0x5a, sizeof(control.data));
 	rfd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (rfd < 0)
-		return result;
+		return "create receiver socket";
+	failure = "create sender socket";
 	sfd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (sfd < 0)
 		goto out;
 
+	failure = "set IP_PKTINFO";
 	errno = 0;
 	ret = setsockopt(rfd, IPPROTO_IP, IP_PKTINFO, &opt, sizeof(opt));
 #if CONFIG_LWIP_NETBUF_RECVINFO
@@ -66,24 +69,30 @@ static int receive_packet_info(in_addr_t destination, bool broadcast,
 	if (ret != -1 || errno != ENOPROTOOPT)
 		goto out;
 #endif
+	failure = "bind receiver";
 	if (bind(rfd, (struct sockaddr *)&addr, sizeof(addr)) ||
 	    getsockname(rfd, (struct sockaddr *)&addr, &addrlen))
 		goto out;
+	failure = "enable broadcast";
 	if (broadcast && setsockopt(sfd, SOL_SOCKET, SO_BROADCAST, &opt,
 				    sizeof(opt)))
 		goto out;
 
+	failure = "send UDP datagram";
 	addr.sin_addr.s_addr = destination;
 	if (sendto(sfd, &tx, sizeof(tx), 0, (struct sockaddr *)&addr,
 		   sizeof(addr)) != sizeof(tx))
 		goto out;
+	failure = "wait for UDP datagram";
 	p = (struct pollfd){ .fd = rfd, .events = POLLIN };
 	if (poll(&p, 1, 1000) != 1 || !(p.revents & POLLIN))
 		goto out;
+	failure = "receive UDP datagram";
 	if (recvmsg(rfd, &msg, MSG_DONTWAIT) != sizeof(rx) || rx != tx ||
 	    (msg.msg_flags & MSG_CTRUNC))
 		goto out;
 
+	failure = "validate IP_PKTINFO control message";
 #if CONFIG_LWIP_NETBUF_RECVINFO
 	if (msg.msg_controllen != CMSG_SPACE(sizeof(*info)))
 		goto out;
@@ -98,24 +107,24 @@ static int receive_packet_info(in_addr_t destination, bool broadcast,
 	if (msg.msg_controllen || CMSG_FIRSTHDR(&msg))
 		goto out;
 #endif
-	result = 0;
+	failure = NULL;
 out:
 	if (sfd >= 0)
 		close(sfd);
 	close(rfd);
-	return result;
+	return failure;
 }
 
 UK_TESTCASE(lwip_udp_pktinfo, receive_packet_info)
 {
 	in_addr_t loopback = htonl(INADDR_LOOPBACK);
 	struct in_pktinfo info;
-	int ret;
+	const char *failure;
 
-	ret = receive_packet_info(loopback, false, &info);
-	UK_TEST_EXPECT_SNUM_EQ(ret, 0);
+	failure = receive_packet_info(loopback, false, &info);
+	UK_TEST_ASSERTF(!failure, "%s", failure ? failure : "packet info");
 #if CONFIG_LWIP_NETBUF_RECVINFO
-	if (ret)
+	if (failure)
 		return;
 	UK_TEST_EXPECT(info.ipi_addr.s_addr == loopback);
 	UK_TEST_EXPECT(info.ipi_spec_dst.s_addr == loopback);
@@ -154,7 +163,7 @@ UK_TESTCASE(lwip_udp_pktinfo, receive_broadcast_packet_info)
 	struct netif *added;
 	ip4_addr_t local, netmask, broadcast;
 	struct in_pktinfo info;
-	int ret;
+	const char *failure;
 
 	IP4_ADDR(&local, 192, 0, 2, 1);
 	IP4_ADDR(&netmask, 255, 255, 255, 0);
@@ -171,9 +180,10 @@ UK_TESTCASE(lwip_udp_pktinfo, receive_broadcast_packet_info)
 	if (!added)
 		return;
 
-	ret = receive_packet_info(ip4_addr_get_u32(&broadcast), true, &info);
-	UK_TEST_EXPECT_SNUM_EQ(ret, 0);
-	if (!ret) {
+	failure = receive_packet_info(ip4_addr_get_u32(&broadcast), true,
+				      &info);
+	UK_TEST_ASSERTF(!failure, "%s", failure ? failure : "packet info");
+	if (!failure) {
 		UK_TEST_EXPECT(info.ipi_addr.s_addr ==
 			       ip4_addr_get_u32(&broadcast));
 		UK_TEST_EXPECT(info.ipi_spec_dst.s_addr ==

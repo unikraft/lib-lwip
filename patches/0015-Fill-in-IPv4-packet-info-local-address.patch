@@ -1,5 +1,5 @@
 diff --git a/src/api/api_msg.c b/src/api/api_msg.c
-index 3953102..41da360 100644
+index 3953102..f886961 100644
 --- a/src/api/api_msg.c
 +++ b/src/api/api_msg.c
 @@ -188,6 +188,9 @@ recv_raw(void *arg, struct raw_pcb *pcb, struct pbuf *p,
@@ -30,7 +30,7 @@ index 3953102..41da360 100644
 +        /* Multicast and broadcast addresses cannot be used as reply sources. */
 +        if (ip4_addr_ismulticast(local) ||
 +            ip4_addr_isbroadcast(local, ip_current_netif())) {
-+          const struct netif *reply_netif = ip4_route(ip4_current_src_addr());
++          const struct netif *reply_netif = ip4_route_lookup(ip4_current_src_addr());
 +          if (reply_netif == NULL) {
 +            reply_netif = ip_current_input_netif();
 +          }
@@ -54,6 +54,76 @@ index 326def2..99954ea 100644
            msg->msg_controllen = CMSG_SPACE(sizeof(struct in_pktinfo));
            wrote_msg = 1;
          } else {
+diff --git a/src/core/ipv4/ip4.c b/src/core/ipv4/ip4.c
+index 26c26a9..66ac686 100644
+--- a/src/core/ipv4/ip4.c
++++ b/src/core/ipv4/ip4.c
+@@ -146,10 +146,11 @@ ip4_route_src(const ip4_addr_t *src, const ip4_addr_t *dest)
+  * IP address given to the function.
+  *
+  * @param dest the destination IP address for which to find the route
++ * @param report_failure whether to account for a routing failure
+  * @return the netif on which to send to reach dest
+  */
+-struct netif *
+-ip4_route(const ip4_addr_t *dest)
++static struct netif *
++ip4_route_select(const ip4_addr_t *dest, u8_t report_failure)
+ {
+ #if !LWIP_SINGLE_NETIF
+   struct netif *netif;
+@@ -217,16 +218,33 @@ ip4_route(const ip4_addr_t *dest)
+       ip4_addr_isany_val(*netif_ip4_addr(netif_default)) || ip4_addr_isloopback(dest)) {
+     /* No matching netif found and default netif is not usable.
+        If this is not good enough for you, use LWIP_HOOK_IP4_ROUTE() */
+-    LWIP_DEBUGF(IP_DEBUG | LWIP_DBG_LEVEL_SERIOUS, ("ip4_route: No route to %"U16_F".%"U16_F".%"U16_F".%"U16_F"\n",
+-                ip4_addr1_16(dest), ip4_addr2_16(dest), ip4_addr3_16(dest), ip4_addr4_16(dest)));
+-    IP_STATS_INC(ip.rterr);
+-    MIB2_STATS_INC(mib2.ipoutnoroutes);
++    if (report_failure) {
++      LWIP_DEBUGF(IP_DEBUG | LWIP_DBG_LEVEL_SERIOUS, ("ip4_route: No route to %"U16_F".%"U16_F".%"U16_F".%"U16_F"\n",
++                  ip4_addr1_16(dest), ip4_addr2_16(dest), ip4_addr3_16(dest), ip4_addr4_16(dest)));
++      IP_STATS_INC(ip.rterr);
++      MIB2_STATS_INC(mib2.ipoutnoroutes);
++    }
+     return NULL;
+   }
+ 
+   return netif_default;
+ }
+ 
++struct netif *
++ip4_route(const ip4_addr_t *dest)
++{
++  return ip4_route_select(dest, 1);
++}
++
++#if LWIP_NETBUF_RECVINFO
++/* Look up an interface for receive metadata without accounting for output. */
++struct netif *
++ip4_route_lookup(const ip4_addr_t *dest)
++{
++  return ip4_route_select(dest, 0);
++}
++#endif /* LWIP_NETBUF_RECVINFO */
++
+ #if IP_FORWARD
+ /**
+  * Determine whether an IP address is in a reserved set of addresses
+diff --git a/src/include/lwip/ip4.h b/src/include/lwip/ip4.h
+index fd35a33..efd875c 100644
+--- a/src/include/lwip/ip4.h
++++ b/src/include/lwip/ip4.h
+@@ -63,6 +63,9 @@ extern "C" {
+ 
+ #define ip_init() /* Compatibility define, no init needed. */
+ struct netif *ip4_route(const ip4_addr_t *dest);
++#if LWIP_NETBUF_RECVINFO
++struct netif *ip4_route_lookup(const ip4_addr_t *dest);
++#endif /* LWIP_NETBUF_RECVINFO */
+ #if LWIP_IPV4_SRC_ROUTING
+ struct netif *ip4_route_src(const ip4_addr_t *src, const ip4_addr_t *dest);
+ #else /* LWIP_IPV4_SRC_ROUTING */
 diff --git a/src/include/lwip/netbuf.h b/src/include/lwip/netbuf.h
 index 42a911b..c54e08c 100644
 --- a/src/include/lwip/netbuf.h
