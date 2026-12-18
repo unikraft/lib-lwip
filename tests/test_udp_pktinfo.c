@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 
 #include <uk/config.h>
+#include <uk/essentials.h>
 #include <uk/test.h>
 
 #if CONFIG_LWIP_NETBUF_RECVINFO
@@ -22,13 +23,10 @@
 #include <lwip/tcpip.h>
 #endif
 
-static const char *receive_packet_info(in_addr_t destination, bool broadcast,
-				       struct in_pktinfo *info)
+static const char *check_datagram(int rfd, int sfd,
+				  const struct sockaddr_in *addr,
+				  bool expect_pktinfo, struct in_pktinfo *info)
 {
-	struct sockaddr_in addr = {
-		.sin_family = AF_INET,
-		.sin_addr.s_addr = broadcast ? htonl(INADDR_ANY) : destination,
-	};
 	union {
 		struct cmsghdr align;
 		char data[CMSG_SPACE(sizeof(struct in_pktinfo))];
@@ -41,16 +39,48 @@ static const char *receive_packet_info(in_addr_t destination, bool broadcast,
 		.msg_control = control.data,
 		.msg_controllen = sizeof(control.data),
 	};
-#if CONFIG_LWIP_NETBUF_RECVINFO
 	struct cmsghdr *cmsg;
-#endif
-	socklen_t addrlen = sizeof(addr);
-	struct pollfd p;
-	int opt = 1;
-	const char *failure;
-	int rfd, sfd, ret;
+	struct pollfd p = { .fd = rfd, .events = POLLIN };
 
 	memset(control.data, 0x5a, sizeof(control.data));
+	if (sendto(sfd, &tx, sizeof(tx), 0, (const struct sockaddr *)addr,
+		   sizeof(*addr)) != sizeof(tx))
+		return "send UDP datagram";
+	if (poll(&p, 1, 1000) != 1 || !(p.revents & POLLIN))
+		return "wait for UDP datagram";
+	if (recvmsg(rfd, &msg, MSG_DONTWAIT) != sizeof(rx) || rx != tx ||
+	    (msg.msg_flags & MSG_CTRUNC))
+		return "receive UDP datagram";
+
+	if (!expect_pktinfo)
+		return msg.msg_controllen ? "unexpected control data" : NULL;
+
+	if (msg.msg_controllen != CMSG_SPACE(sizeof(*info)))
+		return "invalid IP_PKTINFO control buffer length";
+	cmsg = CMSG_FIRSTHDR(&msg);
+	if (!cmsg || cmsg->cmsg_level != IPPROTO_IP ||
+	    cmsg->cmsg_type != IP_PKTINFO ||
+	    cmsg->cmsg_len != CMSG_LEN(sizeof(*info)))
+		return "invalid IP_PKTINFO control message";
+	memcpy(info, CMSG_DATA(cmsg), sizeof(*info));
+	return NULL;
+}
+
+static const char *receive_packet_info(in_addr_t destination, bool broadcast,
+				       struct in_pktinfo *info)
+{
+	struct sockaddr_in addr = {
+		.sin_family = AF_INET,
+		.sin_addr.s_addr = broadcast ? htonl(INADDR_ANY) : destination,
+	};
+	socklen_t addrlen = sizeof(addr);
+	int opt = 1;
+	const char *failure;
+	int rfd, sfd;
+#if CONFIG_LWIP_NETBUF_RECVINFO
+	static const int options[] = { 1, 0, 1 };
+#endif
+
 	rfd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (rfd < 0)
 		return "create receiver socket";
@@ -59,14 +89,10 @@ static const char *receive_packet_info(in_addr_t destination, bool broadcast,
 	if (sfd < 0)
 		goto out;
 
-	failure = "set IP_PKTINFO";
-	errno = 0;
-	ret = setsockopt(rfd, IPPROTO_IP, IP_PKTINFO, &opt, sizeof(opt));
-#if CONFIG_LWIP_NETBUF_RECVINFO
-	if (ret)
-		goto out;
-#else
-	if (ret != -1 || errno != ENOPROTOOPT)
+#if !CONFIG_LWIP_NETBUF_RECVINFO
+	failure = "reject IP_PKTINFO with receive info disabled";
+	if (setsockopt(rfd, IPPROTO_IP, IP_PKTINFO, &opt, sizeof(opt)) != -1 ||
+	    errno != ENOPROTOOPT)
 		goto out;
 #endif
 	failure = "bind receiver";
@@ -78,36 +104,23 @@ static const char *receive_packet_info(in_addr_t destination, bool broadcast,
 				    sizeof(opt)))
 		goto out;
 
-	failure = "send UDP datagram";
 	addr.sin_addr.s_addr = destination;
-	if (sendto(sfd, &tx, sizeof(tx), 0, (struct sockaddr *)&addr,
-		   sizeof(addr)) != sizeof(tx))
-		goto out;
-	failure = "wait for UDP datagram";
-	p = (struct pollfd){ .fd = rfd, .events = POLLIN };
-	if (poll(&p, 1, 1000) != 1 || !(p.revents & POLLIN))
-		goto out;
-	failure = "receive UDP datagram";
-	if (recvmsg(rfd, &msg, MSG_DONTWAIT) != sizeof(rx) || rx != tx ||
-	    (msg.msg_flags & MSG_CTRUNC))
+	failure = check_datagram(rfd, sfd, &addr, false, info);
+	if (failure)
 		goto out;
 
-	failure = "validate IP_PKTINFO control message";
 #if CONFIG_LWIP_NETBUF_RECVINFO
-	if (msg.msg_controllen != CMSG_SPACE(sizeof(*info)))
-		goto out;
-	cmsg = CMSG_FIRSTHDR(&msg);
-	if (!cmsg || cmsg->cmsg_level != IPPROTO_IP ||
-	    cmsg->cmsg_type != IP_PKTINFO ||
-	    cmsg->cmsg_len != CMSG_LEN(sizeof(*info)))
-		goto out;
-	memcpy(info, CMSG_DATA(cmsg), sizeof(*info));
-#else
-	(void)info;
-	if (msg.msg_controllen || CMSG_FIRSTHDR(&msg))
-		goto out;
+	/* Receive a new datagram after each change on the same socket. */
+	for (size_t i = 0; i < ARRAY_SIZE(options); i++) {
+		opt = options[i];
+		failure = opt ? "enable IP_PKTINFO" : "disable IP_PKTINFO";
+		if (setsockopt(rfd, IPPROTO_IP, IP_PKTINFO, &opt, sizeof(opt)))
+			goto out;
+		failure = check_datagram(rfd, sfd, &addr, opt != 0, info);
+		if (failure)
+			goto out;
+	}
 #endif
-	failure = NULL;
 out:
 	if (sfd >= 0)
 		close(sfd);
