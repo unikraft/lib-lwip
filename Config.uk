@@ -338,6 +338,15 @@ menuconfig LWIP_SOCKET
 	default y
 
 if LWIP_SOCKET
+	config LWIP_NETBUF_RECVINFO
+		bool "Receive UDP destination information (IP_PKTINFO)"
+		depends on LWIP_UDP && LWIP_IPV4
+		default n
+		help
+			Enable the IPv4 IP_PKTINFO socket option, which reports
+			the destination address and incoming interface through
+			recvmsg(). This adds destination information to netbufs.
+
 	config LWIP_UDP_RECVMBOX_FACTOR
 		int "Factor for UDP recvmbox"
 		depends on LWIP_UDP
@@ -362,7 +371,7 @@ if LWIP_SOCKET
 		select LIBUKTEST
 		select LIBPOSIX_POLL
 		help
-			The tests use IPv4 TCP sockets on the loop interface.
+			The tests use IPv4 sockets on the loop interface.
 endif
 
 menuconfig LWIP_DEBUG

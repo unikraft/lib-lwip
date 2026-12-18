@@ -1,0 +1,132 @@
+From: Sheng <hsdai22@m.fudan.edu.cn>
+Subject: [PATCH] sockets: Fill in IPv4 packet info local address
+
+Save the preferred local reply address with each IPv4 UDP datagram
+and report it in ipi_spec_dst. For broadcast and multicast, look
+up the reply interface without accounting for output errors.
+
+Signed-off-by: Sheng <hsdai22@m.fudan.edu.cn>
+
+diff --git a/src/api/api_msg.c b/src/api/api_msg.c
+index 392292a..8acde91 100644
+--- a/src/api/api_msg.c
++++ b/src/api/api_msg.c
+@@ -270,6 +270,22 @@ recv_udp(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+       buf->flags = NETBUF_FLAG_DESTADDR;
+       ip_addr_set(&buf->toaddr, ip_current_dest_addr());
+       buf->toport_chksum = udphdr->dest;
++#if LWIP_IPV4
++      if (IP_IS_V4(&buf->toaddr)) {
++        const ip4_addr_t *local = ip4_current_dest_addr();
++
++        /* Multicast and broadcast addresses cannot be used as reply sources. */
++        if (ip4_addr_ismulticast(local) ||
++            ip4_addr_isbroadcast(local, ip_current_netif())) {
++          const struct netif *reply_netif = ip4_route_lookup(ip4_current_src_addr());
++          if (reply_netif == NULL) {
++            reply_netif = ip_current_input_netif();
++          }
++          local = netif_ip4_addr(reply_netif);
++        }
++        ip4_addr_copy(buf->pktinfo_local_ip4, *local);
++      }
++#endif /* LWIP_IPV4 */
+     }
+ #endif /* LWIP_NETBUF_RECVINFO */
+   }
+diff --git a/src/api/sockets.c b/src/api/sockets.c
+index 326def2..99954ea 100644
+--- a/src/api/sockets.c
++++ b/src/api/sockets.c
+@@ -1176,6 +1176,7 @@ lwip_recvfrom_udp_raw(struct lwip_sock *sock, int flags, struct msghdr *msg, u16
+           chdr->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+           pkti->ipi_ifindex = buf->p->if_idx;
+           inet_addr_from_ip4addr(&pkti->ipi_addr, ip_2_ip4(netbuf_destaddr(buf)));
++          inet_addr_from_ip4addr(&pkti->ipi_spec_dst, &buf->pktinfo_local_ip4);
+           msg->msg_controllen = CMSG_SPACE(sizeof(struct in_pktinfo));
+           wrote_msg = 1;
+         } else {
+diff --git a/src/core/ipv4/ip4.c b/src/core/ipv4/ip4.c
+index 26c26a9..66ac686 100644
+--- a/src/core/ipv4/ip4.c
++++ b/src/core/ipv4/ip4.c
+@@ -146,10 +146,11 @@ ip4_route_src(const ip4_addr_t *src, const ip4_addr_t *dest)
+  * IP address given to the function.
+  *
+  * @param dest the destination IP address for which to find the route
++ * @param report_failure whether to account for a routing failure
+  * @return the netif on which to send to reach dest
+  */
+-struct netif *
+-ip4_route(const ip4_addr_t *dest)
++static struct netif *
++ip4_route_select(const ip4_addr_t *dest, u8_t report_failure)
+ {
+ #if !LWIP_SINGLE_NETIF
+   struct netif *netif;
+@@ -217,16 +218,33 @@ ip4_route(const ip4_addr_t *dest)
+       ip4_addr_isany_val(*netif_ip4_addr(netif_default)) || ip4_addr_isloopback(dest)) {
+     /* No matching netif found and default netif is not usable.
+        If this is not good enough for you, use LWIP_HOOK_IP4_ROUTE() */
+-    LWIP_DEBUGF(IP_DEBUG | LWIP_DBG_LEVEL_SERIOUS, ("ip4_route: No route to %"U16_F".%"U16_F".%"U16_F".%"U16_F"\n",
+-                ip4_addr1_16(dest), ip4_addr2_16(dest), ip4_addr3_16(dest), ip4_addr4_16(dest)));
+-    IP_STATS_INC(ip.rterr);
+-    MIB2_STATS_INC(mib2.ipoutnoroutes);
++    if (report_failure) {
++      LWIP_DEBUGF(IP_DEBUG | LWIP_DBG_LEVEL_SERIOUS, ("ip4_route: No route to %"U16_F".%"U16_F".%"U16_F".%"U16_F"\n",
++                  ip4_addr1_16(dest), ip4_addr2_16(dest), ip4_addr3_16(dest), ip4_addr4_16(dest)));
++      IP_STATS_INC(ip.rterr);
++      MIB2_STATS_INC(mib2.ipoutnoroutes);
++    }
+     return NULL;
+   }
+ 
+   return netif_default;
+ }
+ 
++struct netif *
++ip4_route(const ip4_addr_t *dest)
++{
++  return ip4_route_select(dest, 1);
++}
++
++#if LWIP_NETBUF_RECVINFO
++/* Look up an interface for receive metadata without accounting for output. */
++struct netif *
++ip4_route_lookup(const ip4_addr_t *dest)
++{
++  return ip4_route_select(dest, 0);
++}
++#endif /* LWIP_NETBUF_RECVINFO */
++
+ #if IP_FORWARD
+ /**
+  * Determine whether an IP address is in a reserved set of addresses
+diff --git a/src/include/lwip/ip4.h b/src/include/lwip/ip4.h
+index fd35a33..efd875c 100644
+--- a/src/include/lwip/ip4.h
++++ b/src/include/lwip/ip4.h
+@@ -63,6 +63,9 @@ extern "C" {
+ 
+ #define ip_init() /* Compatibility define, no init needed. */
+ struct netif *ip4_route(const ip4_addr_t *dest);
++#if LWIP_NETBUF_RECVINFO
++struct netif *ip4_route_lookup(const ip4_addr_t *dest);
++#endif /* LWIP_NETBUF_RECVINFO */
+ #if LWIP_IPV4_SRC_ROUTING
+ struct netif *ip4_route_src(const ip4_addr_t *src, const ip4_addr_t *dest);
+ #else /* LWIP_IPV4_SRC_ROUTING */
+diff --git a/src/include/lwip/netbuf.h b/src/include/lwip/netbuf.h
+index 42a911b..c54e08c 100644
+--- a/src/include/lwip/netbuf.h
++++ b/src/include/lwip/netbuf.h
+@@ -66,6 +66,9 @@ struct netbuf {
+   u16_t toport_chksum;
+ #if LWIP_NETBUF_RECVINFO
+   ip_addr_t toaddr;
++#if LWIP_IPV4
++  ip4_addr_t pktinfo_local_ip4;
++#endif /* LWIP_IPV4 */
+ #endif /* LWIP_NETBUF_RECVINFO */
+ #endif /* LWIP_NETBUF_RECVINFO || LWIP_CHECKSUM_ON_COPY */
+ };
