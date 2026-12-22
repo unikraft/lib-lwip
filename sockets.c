@@ -248,11 +248,14 @@ lwip_posix_socket_listen(posix_sock *file, int backlog)
 	return LWIP_ERR(lwip_listen, lwip_fd, backlog);
 }
 
+static void lwip_posix_socket_update_events(posix_sock *file);
+
 static ssize_t
 lwip_posix_socket_recvfrom(posix_sock *file, void *restrict buf,
 			   size_t len, int flags, struct sockaddr *from,
 			   socklen_t *restrict fromlen)
 {
+	ssize_t ret;
 	int lwip_fd;
 
 	flags = _lwip_ignore_noncrit_msgflags(flags);
@@ -260,13 +263,17 @@ lwip_posix_socket_recvfrom(posix_sock *file, void *restrict buf,
 	lwip_fd = _lwip_getfd(file);
 	UK_ASSERT(lwip_fd >= 0);
 
-	return LWIP_ERR(lwip_recvfrom, lwip_fd, buf, len, flags, from, fromlen);
+	ret = LWIP_ERR(lwip_recvfrom, lwip_fd, buf, len, flags, from, fromlen);
+	lwip_posix_socket_update_events(file);
+
+	return ret;
 }
 
 static ssize_t
 lwip_posix_socket_recvmsg(posix_sock *file, struct msghdr *msg,
 			  int flags)
 {
+	ssize_t ret;
 	int lwip_fd;
 
 	flags = _lwip_ignore_noncrit_msgflags(flags);
@@ -274,7 +281,10 @@ lwip_posix_socket_recvmsg(posix_sock *file, struct msghdr *msg,
 	lwip_fd = _lwip_getfd(file);
 	UK_ASSERT(lwip_fd >= 0);
 
-	return LWIP_ERR(lwip_recvmsg, lwip_fd, msg, flags);
+	ret = LWIP_ERR(lwip_recvmsg, lwip_fd, msg, flags);
+	lwip_posix_socket_update_events(file);
+
+	return ret;
 }
 
 static ssize_t
@@ -311,12 +321,16 @@ static ssize_t
 lwip_posix_socket_read(posix_sock *file, const struct iovec *iov,
 		       size_t iovcnt)
 {
+	ssize_t ret;
 	int lwip_fd;
 
 	lwip_fd = _lwip_getfd(file);
 	UK_ASSERT(lwip_fd >= 0);
 
-	return LWIP_ERR(lwip_readv, lwip_fd, iov, iovcnt);
+	ret = LWIP_ERR(lwip_readv, lwip_fd, iov, iovcnt);
+	lwip_posix_socket_update_events(file);
+
+	return ret;
 }
 
 static ssize_t
@@ -442,6 +456,27 @@ lwip_posix_socket_poll_setup(posix_sock *file)
 	sock->sock_data = (void *)file;
 	SYS_ARCH_UNPROTECT(lev);
 	posix_sock_event_assign(file, revents);
+}
+
+/*
+ * lwIP signals NETCONN_EVT_RCVMINUS when a receive call takes a pbuf off the
+ * receive mailbox. The event callback computes the socket events at that
+ * moment. For a partial read, lwIP stores the unread rest in sock->lastdata
+ * only after that, so the published events lack EPOLLIN even though data is
+ * still buffered. Recompute and publish them once the receive call is done.
+ * Do it under the same lock as the event callback.
+ */
+static void
+lwip_posix_socket_update_events(posix_sock *file)
+{
+	struct lwip_sock *sock;
+	SYS_ARCH_DECL_PROTECT(lev);
+
+	SYS_ARCH_PROTECT(lev);
+	sock = lwip_socket_dbg_get_socket(_lwip_getfd(file));
+	if (sock)
+		posix_sock_event_assign(file, get_lwip_socket_events(sock));
+	SYS_ARCH_UNPROTECT(lev);
 }
 
 static struct posix_socket_ops lwip_posix_socket_ops = {
