@@ -338,6 +338,17 @@ menuconfig LWIP_SOCKET
 	default y
 
 if LWIP_SOCKET
+	config LWIP_NETBUF_RECVINFO
+		bool "Receive UDP destination information (IP_PKTINFO)"
+		depends on LWIP_UDP && LWIP_IPV4
+		default n
+		help
+			Enable the IPv4 IP_PKTINFO socket option. When set on a
+			socket, recvmsg() reports the receiving interface index
+			(ipi_ifindex), the packet header destination (ipi_addr),
+			and the preferred local source address for replies
+			(ipi_spec_dst). This adds receive metadata to netbufs.
+
 	config LWIP_UDP_RECVMBOX_FACTOR
 		int "Factor for UDP recvmbox"
 		depends on LWIP_UDP
