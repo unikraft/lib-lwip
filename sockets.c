@@ -33,6 +33,8 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <errno.h>
+
 #include <uk/config.h>
 #include <uk/assert.h>
 #include <uk/print.h>
@@ -102,6 +104,11 @@ lwip_posix_socket_create(struct posix_socket_driver *d, int family, int type,
 
 	flags = type & SOCK_FLAGS;
 	type = type & ~SOCK_FLAGS;
+
+#if !LWIP_UDP
+	if (type == SOCK_DGRAM)
+		return ERR2PTR(-EPROTONOSUPPORT);
+#endif
 
 	lwip_fd = LWIP_ERR(lwip_socket, family, type, protocol);
 	if (unlikely(lwip_fd < 0))
