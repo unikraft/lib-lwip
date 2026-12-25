@@ -1,0 +1,156 @@
+From: Jonas Borchelt <git.jb@connected.link>
+Subject: [PATCH] TCP: Notify attached owners when releasing TIME_WAIT PCBs
+
+A socket that shut down only its send side can still own the PCB.
+Notify its error callback after unlinking and freeing the PCB, even
+with a null callback argument. Detach the callback on full close
+unless the FIN is pending. Restart the timer walk only after callbacks
+and stop the reset walk at the matching entry.
+
+Signed-off-by: Jonas Borchelt <git.jb@connected.link>
+---
+--- a/src/core/tcp.c
++++ b/src/core/tcp.c
+@@ -228,6 +228,33 @@ tcp_free_listen(struct tcp_pcb *pcb)
+   memp_free(MEMP_TCP_PCB_LISTEN, pcb);
+ }
+
++/**
++ * Free a TIME_WAIT pcb that has already been unlinked from tcp_tw_pcbs.
++ *
++ * A netconn that only shut down its send side (shutdown(SHUT_WR) without
++ * close) still owns its pcb when that pcb reaches TIME_WAIT. Every path that
++ * releases a TIME_WAIT pcb (RST, 2*MSL expiry, tcp_kill_timewait) must tell
++ * such an owner through its err callback, otherwise the owner keeps a
++ * dangling pcb pointer and a later tcp_recved() runs on freed memory.
++ * The callback is invoked after the pcb is freed, as in tcp_abandon().
++ */
++void
++tcp_free_timewait(struct tcp_pcb *pcb, err_t err)
++{
++#if LWIP_CALLBACK_API
++  tcp_err_fn errf;
++#endif /* LWIP_CALLBACK_API */
++  void *errf_arg;
++
++  LWIP_ASSERT("tcp_free_timewait: TIME_WAIT", pcb->state == TIME_WAIT);
++#if LWIP_CALLBACK_API
++  errf = pcb->errf;
++#endif /* LWIP_CALLBACK_API */
++  errf_arg = pcb->callback_arg;
++  tcp_free(pcb);
++  TCP_EVENT_ERR(TIME_WAIT, errf, errf_arg, err);
++}
++
+ /**
+  * Called periodically to dispatch TCP timers.
+  */
+@@ -348,6 +375,8 @@ tcp_backlog_accepted(struct tcp_pcb *pcb)
+ static err_t
+ tcp_close_shutdown(struct tcp_pcb *pcb, u8_t rst_on_unacked_data)
+ {
++  err_t err;
++
+   LWIP_ASSERT("tcp_close_shutdown: invalid pcb", pcb != NULL);
+
+   if (rst_on_unacked_data && ((pcb->state == ESTABLISHED) || (pcb->state == CLOSE_WAIT))) {
+@@ -366,6 +395,9 @@ tcp_close_shutdown(struct tcp_pcb *pcb, u8_t rst_on_unacked_data)
+       /* Deallocate the pcb since we already sent a RST for it */
+       if (tcp_input_pcb == pcb) {
+         /* prevent using a deallocated pcb: free it from tcp_input later */
++#if LWIP_CALLBACK_API
++        pcb->errf = NULL;
++#endif /* LWIP_CALLBACK_API */
+         tcp_trigger_input_pcb_close();
+       } else {
+         tcp_free(pcb);
+@@ -401,7 +433,16 @@ tcp_close_shutdown(struct tcp_pcb *pcb, u8_t rst_on_unacked_data)
+       MIB2_STATS_INC(mib2.tcpattemptfails);
+       break;
+     default:
+-      return tcp_close_shutdown_fin(pcb);
++      err = tcp_close_shutdown_fin(pcb);
++#if LWIP_CALLBACK_API
++      /* A full close releases the caller's context. A pending FIN
++         still needs the callback if the connection is aborted. */
++      if (err == ERR_OK && rst_on_unacked_data &&
++          !(pcb->flags & TF_CLOSEPEND)) {
++        pcb->errf = NULL;
++      }
++#endif /* LWIP_CALLBACK_API */
++      return err;
+   }
+   return ERR_OK;
+ }
+@@ -580,8 +621,14 @@ tcp_abandon(struct tcp_pcb *pcb, int reset)
+      are in an active state, call the receive function associated with
+      the PCB with a NULL argument, and send an RST to the remote end. */
+   if (pcb->state == TIME_WAIT) {
+-    tcp_pcb_remove(&tcp_tw_pcbs, pcb);
+-    tcp_free(pcb);
++    TCP_RMV(&tcp_tw_pcbs, pcb);
++    tcp_pcb_purge(pcb);
++    LWIP_ASSERT("unsent segments leaking", pcb->unsent == NULL);
++    LWIP_ASSERT("unacked segments leaking", pcb->unacked == NULL);
++#if TCP_QUEUE_OOSEQ
++    LWIP_ASSERT("ooseq segments leaking", pcb->ooseq == NULL);
++#endif /* TCP_QUEUE_OOSEQ */
++    tcp_free_timewait(pcb, ERR_ABRT);
+   } else {
+     int send_rst = 0;
+     u16_t local_port = 0;
+@@ -1497,7 +1544,10 @@ tcp_slowtmr_start:
+
+     /* If the PCB should be removed, do it. */
+     if (pcb_remove) {
+-      struct tcp_pcb *pcb2;
++#if LWIP_CALLBACK_API
++      struct tcp_pcb *next = pcb->next;
++      int notify = pcb->errf != NULL;
++#endif /* LWIP_CALLBACK_API */
+       tcp_pcb_purge(pcb);
+       /* Remove PCB from tcp_tw_pcbs list. */
+       if (prev != NULL) {
+@@ -1508,9 +1558,16 @@ tcp_slowtmr_start:
+         LWIP_ASSERT("tcp_slowtmr: first pcb == tcp_tw_pcbs", tcp_tw_pcbs == pcb);
+         tcp_tw_pcbs = pcb->next;
+       }
+-      pcb2 = pcb;
+-      pcb = pcb->next;
+-      tcp_free(pcb2);
++      tcp_free_timewait(pcb, ERR_CLSD);
++#if LWIP_CALLBACK_API
++      if (!notify) {
++        pcb = next;
++        continue;
++      }
++#endif /* LWIP_CALLBACK_API */
++      /* A callback may have removed either neighbour. */
++      prev = NULL;
++      pcb = tcp_tw_pcbs;
+     } else {
+       prev = pcb;
+       pcb = pcb->next;
+--- a/src/core/tcp_in.c
++++ b/src/core/tcp_in.c
+@@ -758,8 +758,8 @@ tcp_timewait_input(struct tcp_pcb *pcb)
+           } else {
+             tcp_tw_pcbs = pcb->next;
+           }
+-          pcbi = pcbi->next;
+-          tcp_free(pcb);
++          tcp_free_timewait(pcb, ERR_RST);
++          break;
+         } else {
+           prev = pcbi;
+           pcbi = pcbi->next;
+--- a/src/include/lwip/priv/tcp_priv.h
++++ b/src/include/lwip/priv/tcp_priv.h
+@@ -78,6 +78,7 @@ void             tcp_input   (struct pbuf *p, struct netif *inp);
+ /* Used within the TCP code only: */
+ struct tcp_pcb * tcp_alloc   (u8_t prio);
+ void             tcp_free    (struct tcp_pcb *pcb);
++void             tcp_free_timewait(struct tcp_pcb *pcb, err_t err);
+ void             tcp_abandon (struct tcp_pcb *pcb, int reset);
+ err_t            tcp_send_empty_ack(struct tcp_pcb *pcb);
+ err_t            tcp_rexmit  (struct tcp_pcb *pcb);
