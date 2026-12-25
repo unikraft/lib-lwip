@@ -77,6 +77,15 @@ config LWIP_UKNETDEV_TX_CSUM
 	  Let capable network devices, including Xen netfront, complete
 	  IPv4 TCP checksums for packets that fit the interface MTU.
 
+config LWIP_UKNETDEV_RX_CSUM
+	bool "Use receive checksum metadata for IPv4 TCP"
+	depends on LWIP_UKNETDEV && LWIP_IPV4 && LWIP_TCP
+	help
+	  Check IPv4 and TCP in software unless the device has validated
+	  the TCP checksum. Complete partial checksums before input.
+	  When disabled, rely on the virtual link to validate incoming
+	  packets, which may carry partial checksums.
+
 if LWIP_UKNETDEV
 config LWIP_UKNETDEV_POLLONLY
        depends on LWIP_THREADS

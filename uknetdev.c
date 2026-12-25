@@ -52,13 +52,13 @@
 #include "lwip/ethip6.h"
 #include "netif/etharp.h"
 #include "netif/ethernet.h"
-#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM || CONFIG_LWIP_UKNETDEV_RX_CSUM
 #include "lwip/inet_chksum.h"
 #include "lwip/prot/ethernet.h"
 #include "lwip/prot/ip.h"
 #include "lwip/prot/ip4.h"
 #include "lwip/prot/tcp.h"
-#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM */
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM || CONFIG_LWIP_UKNETDEV_RX_CSUM */
 #include <uk/atomic.h>
 
 #include <uk/essentials.h>
@@ -138,7 +138,7 @@ static uint16_t netif_alloc_rxpkts(void *argp, struct uk_netbuf *nb[],
 	return i;
 }
 
-#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM || CONFIG_LWIP_UKNETDEV_RX_CSUM
 static u16_t uknetdev_ipv4_offset(const void *data, u16_t len)
 {
 	const struct eth_hdr *eth = data;
@@ -158,7 +158,9 @@ static u16_t uknetdev_ipv4_offset(const void *data, u16_t len)
 		return 0;
 	return SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR;
 }
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM || CONFIG_LWIP_UKNETDEV_RX_CSUM */
 
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
 static int uknetdev_tx_tcp_checksum(struct uk_netbuf *nb)
 {
 	struct ip_hdr *ip;
@@ -270,6 +272,83 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 	return ERR_OK;
 }
 
+#if CONFIG_LWIP_UKNETDEV_RX_CSUM
+static int uknetdev_rx_complete_csum(struct pbuf *p, const struct uk_netbuf *nb,
+				     u16_t frame_len)
+{
+	unsigned int field = (unsigned int)nb->csum_start + nb->csum_offset;
+	struct pbuf *part, tail;
+	u16_t offset, checksum;
+
+	if (nb->csum_start < SIZEOF_ETH_HDR ||
+	    field + sizeof(checksum) > frame_len)
+		return -EINVAL;
+
+	/* Drop Ethernet padding before completing the transport checksum. */
+	if (frame_len < p->tot_len)
+		pbuf_realloc(p, frame_len);
+
+	part = pbuf_skip(p, nb->csum_start, &offset);
+	if (!part)
+		return -EINVAL;
+
+	tail = *part;
+	tail.payload = (char *)tail.payload + offset;
+	tail.len -= offset;
+	tail.tot_len -= offset;
+	checksum = inet_chksum_pbuf(&tail);
+	if (!checksum)
+		checksum = 0xffff;
+	if (pbuf_take_at(p, &checksum, sizeof(checksum), field) != ERR_OK)
+		return -EINVAL;
+	return 0;
+}
+
+static int uknetdev_rx_checksum(struct pbuf *p, const struct uk_netbuf *nb)
+{
+	const struct ip_hdr *ip;
+	u16_t ip_offset, ip_length, header_length;
+	int partial = (nb->flags & UK_NETBUF_F_PARTIAL_CSUM) && nb->csum_start;
+
+	if (!(nb->flags & (UK_NETBUF_F_DATA_VALID | UK_NETBUF_F_PARTIAL_CSUM)))
+		return 0;
+
+	ip_offset = uknetdev_ipv4_offset(p->payload, p->len);
+	if (!ip_offset) {
+		if (partial)
+			return uknetdev_rx_complete_csum(p, nb, p->tot_len);
+		return 0;
+	}
+	if (p->len < ip_offset + IP_HLEN)
+		return 0;
+
+	ip = (const struct ip_hdr *)((const char *)p->payload + ip_offset);
+	header_length = IPH_HL_BYTES(ip);
+	ip_length = lwip_ntohs(IPH_LEN(ip));
+	if (IPH_V(ip) != 4 || header_length < IP_HLEN ||
+	    ip_length < header_length || ip_offset + ip_length > p->tot_len ||
+	    (IPH_OFFSET(ip) & PP_HTONS(IP_OFFMASK | IP_MF)))
+		return 0;
+
+	if (partial && nb->csum_start < ip_offset + header_length)
+		return 0;
+
+	if (IPH_PROTO(ip) == IP_PROTO_TCP) {
+		if (ip_length < header_length + TCP_HLEN)
+			return 0;
+		if (partial &&
+		    (nb->csum_start != ip_offset + header_length ||
+		     nb->csum_offset != offsetof(struct tcp_hdr, chksum)))
+			return 0;
+		p->flags |= PBUF_FLAG_RX_TCP_CSUM_VALID;
+	}
+
+	if (partial)
+		return uknetdev_rx_complete_csum(p, nb, ip_offset + ip_length);
+	return 0;
+}
+#endif /* CONFIG_LWIP_UKNETDEV_RX_CSUM */
+
 static void uknetdev_input(struct uk_netdev *dev,
 			   uint16_t queue_id __unused, void *argp)
 {
@@ -333,6 +412,12 @@ static void uknetdev_input(struct uk_netdev *dev,
 			pbuf_cat(p, pi);
 			nbi = nbi->next;
 		}
+#if CONFIG_LWIP_UKNETDEV_RX_CSUM
+		if (uknetdev_rx_checksum(p, nb)) {
+			pbuf_free(p);
+			continue;
+		}
+#endif /* CONFIG_LWIP_UKNETDEV_RX_CSUM */
 		err = nf->input(p, nf);
 		if (unlikely(err != ERR_OK)) {
 #if CONFIG_LWIP_THREADS && CONFIG_LIBUKNETDEV_DISPATCHERTHREADS
@@ -668,23 +753,20 @@ err_t uknetdev_init(struct netif *nf)
 
 #if LWIP_CHECKSUM_CTRL_PER_NETIF
 	/*
-	 * Checksum settings
-	 * TODO: libuknetdev does not support checksum capabilities yet.
-	 *       Because of this, we need to calculate the checksum for every
-	 *       outgoing packet in software. We assume that we receive packets
-	 *       from a virtual interface, so the host was doing a check for us
-	 *       already. In case of guest-to-guest communication, the checksum
-	 *       field may be incorrect because the other guest expects that the
-	 *       host is offloading the calculation to hardware as soon as a
-	 *       packet leaves the physical host machine. At this point, the
-	 *       best we can do is not to check any checksums on incoming
-	 *       traffic and assume everything is fine.
+	 * Generate checksums in software for TX packets without offload.
+	 * Without the RX option, rely on the virtual link to verify incoming
+	 * packets, including traffic received with a partial checksum.
 	 */
 	NETIF_SET_CHECKSUM_CTRL(nf, (NETIF_CHECKSUM_GEN_IP
 				     | NETIF_CHECKSUM_GEN_UDP
 				     | NETIF_CHECKSUM_GEN_TCP
 				     | NETIF_CHECKSUM_GEN_ICMP
 				     | NETIF_CHECKSUM_GEN_ICMP6));
+#if CONFIG_LWIP_UKNETDEV_RX_CSUM
+	/* Only the per-packet validation flag can bypass the TCP check. */
+	nf->chksum_flags |= NETIF_CHECKSUM_CHECK_IP |
+			    NETIF_CHECKSUM_CHECK_TCP;
+#endif /* CONFIG_LWIP_UKNETDEV_RX_CSUM */
 	LWIP_DEBUGF(NETIF_DEBUG,
 		    ("%s: %c%c%u: chksum_flags: %"PRIx16"\n",
 		     __func__, nf->name[0], nf->name[1], nf->num,
