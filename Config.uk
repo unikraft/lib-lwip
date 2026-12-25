@@ -70,6 +70,13 @@ config LWIP_UKNETDEV
 		driver does not support receive interrupts the network
 		interfaces have to be polled manually (uknetdev_poll()).
 
+config LWIP_UKNETDEV_TX_CSUM
+	bool "Offload IPv4 TCP transmit checksums"
+	depends on LWIP_UKNETDEV && LWIP_IPV4 && LWIP_TCP
+	help
+	  Let capable network devices, including Xen netfront, complete
+	  IPv4 TCP checksums for packets that fit the interface MTU.
+
 if LWIP_UKNETDEV
 config LWIP_UKNETDEV_POLLONLY
        depends on LWIP_THREADS

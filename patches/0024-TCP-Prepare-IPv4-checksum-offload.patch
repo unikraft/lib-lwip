@@ -1,0 +1,87 @@
+From: Jonas Borchelt <git.jb@connected.link>
+Subject: [PATCH] TCP: Prepare IPv4 transmit checksum offload
+
+Leave the pseudo-header sum in the TCP header when the interface can
+finish the checksum and the segment fits the MTU. Keep the software
+path for loopback and preserve the offload flag across ARP queue copies.
+
+Signed-off-by: Jonas Borchelt <git.jb@connected.link>
+---
+diff --git a/src/core/ipv4/etharp.c b/src/core/ipv4/etharp.c
+index c3a5a10..06bbf7b 100644
+--- a/src/core/ipv4/etharp.c
++++ b/src/core/ipv4/etharp.c
+@@ -1024,6 +1024,11 @@ etharp_query(struct netif *netif, const ip4_addr_t *ipaddr, struct pbuf *q)
+     if (copy_needed) {
+       /* copy the whole packet into new pbufs */
+       p = pbuf_clone(PBUF_LINK, PBUF_RAM, q);
++#if CONFIG_LWIP_UKNETDEV_TX_CSUM
++      if (p != NULL) {
++        p->flags |= q->flags & PBUF_FLAG_TX_TCP_CSUM;
++      }
++#endif
+     } else {
+       /* referencing the old pbuf is enough */
+       p = q;
+diff --git a/src/core/tcp_out.c b/src/core/tcp_out.c
+index 8149d39..d311e74 100644
+--- a/src/core/tcp_out.c
++++ b/src/core/tcp_out.c
+@@ -71,6 +71,9 @@
+ #include "lwip/ip_addr.h"
+ #include "lwip/netif.h"
+ #include "lwip/inet_chksum.h"
++#if CONFIG_LWIP_UKNETDEV_TX_CSUM
++#include "lwip/prot/ip4.h"
++#endif
+ #include "lwip/stats.h"
+ #include "lwip/ip6.h"
+ #include "lwip/ip6_addr.h"
+@@ -1565,6 +1568,17 @@ tcp_output_segment(struct tcp_seg *seg, struct tcp_pcb *pcb, struct netif *netif
+   LWIP_ASSERT("options not filled", (u8_t *)opts == ((u8_t *)(seg->tcphdr + 1)) + LWIP_TCP_OPT_LENGTH_SEGMENT(seg->flags, pcb));
+
+ #if CHECKSUM_GEN_TCP
++#if CONFIG_LWIP_UKNETDEV_TX_CSUM
++  seg->p->flags &= (u8_t)~PBUF_FLAG_TX_TCP_CSUM;
++  if ((netif->flags & NETIF_FLAG_TX_TCP_CSUM) &&
++      IP_IS_V4(&pcb->remote_ip) && seg->p->tot_len + IP_HLEN <= netif->mtu &&
++      !ip4_addr_isloopback(ip_2_ip4(&pcb->remote_ip)) &&
++      !ip4_addr_cmp(ip_2_ip4(&pcb->remote_ip), netif_ip4_addr(netif))) {
++    seg->tcphdr->chksum = (u16_t)~inet_chksum_pseudo(NULL, IP_PROTO_TCP,
++        seg->p->tot_len, ip_2_ip4(&pcb->local_ip), ip_2_ip4(&pcb->remote_ip));
++    seg->p->flags |= PBUF_FLAG_TX_TCP_CSUM;
++  } else
++#endif
+   IF__NETIF_CHECKSUM_ENABLED(netif, NETIF_CHECKSUM_GEN_TCP) {
+ #if TCP_CHECKSUM_ON_COPY
+     u32_t acc;
+diff --git a/src/include/lwip/netif.h b/src/include/lwip/netif.h
+index 9a16ded..a1ea946 100644
+--- a/src/include/lwip/netif.h
++++ b/src/include/lwip/netif.h
+@@ -105,6 +105,10 @@ extern "C" {
+ /** If set, the netif has MLD6 capability.
+  * Set by the netif driver in its init function. */
+ #define NETIF_FLAG_MLD6         0x40U
++#if CONFIG_LWIP_UKNETDEV_TX_CSUM
++/** The link output can complete an IPv4 TCP pseudo-header checksum. */
++#define NETIF_FLAG_TX_TCP_CSUM  0x80U
++#endif
+
+ /**
+  * @}
+diff --git a/src/include/lwip/pbuf.h b/src/include/lwip/pbuf.h
+index e5daf96..4c4393d 100644
+--- a/src/include/lwip/pbuf.h
++++ b/src/include/lwip/pbuf.h
+@@ -181,6 +181,10 @@ typedef enum {
+ #define PBUF_FLAG_LLMCAST   0x10U
+ /** indicates this pbuf includes a TCP FIN flag */
+ #define PBUF_FLAG_TCP_FIN   0x20U
++#if CONFIG_LWIP_UKNETDEV_TX_CSUM
++/** The TCP checksum contains only the IPv4 pseudo-header sum. */
++#define PBUF_FLAG_TX_TCP_CSUM 0x40U
++#endif
+
+ /** Main packet buffer struct */
+ struct pbuf {

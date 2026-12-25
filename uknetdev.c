@@ -32,6 +32,7 @@
  */
 
 #include <uk/config.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -51,6 +52,13 @@
 #include "lwip/ethip6.h"
 #include "netif/etharp.h"
 #include "netif/ethernet.h"
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+#include "lwip/inet_chksum.h"
+#include "lwip/prot/ethernet.h"
+#include "lwip/prot/ip.h"
+#include "lwip/prot/ip4.h"
+#include "lwip/prot/tcp.h"
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM */
 #include <uk/atomic.h>
 
 #include <uk/essentials.h>
@@ -130,6 +138,62 @@ static uint16_t netif_alloc_rxpkts(void *argp, struct uk_netbuf *nb[],
 	return i;
 }
 
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+static u16_t uknetdev_ipv4_offset(const void *data, u16_t len)
+{
+	const struct eth_hdr *eth = data;
+	const struct eth_vlan_hdr *vlan;
+
+	if (len < SIZEOF_ETH_HDR)
+		return 0;
+	if (eth->type == PP_HTONS(ETHTYPE_IP))
+		return SIZEOF_ETH_HDR;
+	if (eth->type != PP_HTONS(ETHTYPE_VLAN) ||
+	    len < SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR)
+		return 0;
+
+	vlan = (const struct eth_vlan_hdr *)((const char *)data +
+					     SIZEOF_ETH_HDR);
+	if (vlan->tpid != PP_HTONS(ETHTYPE_IP))
+		return 0;
+	return SIZEOF_ETH_HDR + SIZEOF_VLAN_HDR;
+}
+
+static int uknetdev_tx_tcp_checksum(struct uk_netbuf *nb)
+{
+	struct ip_hdr *ip;
+	struct tcp_hdr *tcp;
+	u16_t offset, ip_len, header_len;
+
+	offset = uknetdev_ipv4_offset(nb->data, nb->len);
+	if (!offset || nb->len < offset + IP_HLEN)
+		return -EINVAL;
+
+	ip = (struct ip_hdr *)((char *)nb->data + offset);
+	header_len = IPH_HL_BYTES(ip);
+	ip_len = lwip_ntohs(IPH_LEN(ip));
+	if (IPH_V(ip) != 4 || header_len < IP_HLEN ||
+	    IPH_PROTO(ip) != IP_PROTO_TCP || ip_len < header_len + TCP_HLEN ||
+	    offset + ip_len > nb->len)
+		return -EINVAL;
+
+	/* The device would include padding in the checksum. For tagged or
+	 * padded frames, complete the pseudo-header sum over just the TCP
+	 * segment in the private transmit buffer.
+	 */
+	if (offset != SIZEOF_ETH_HDR || offset + ip_len != nb->len) {
+		tcp = (struct tcp_hdr *)((char *)ip + header_len);
+		tcp->chksum = inet_chksum(tcp, ip_len - header_len);
+		return 0;
+	}
+
+	nb->csum_start = offset + header_len;
+	nb->csum_offset = offsetof(struct tcp_hdr, chksum);
+	nb->flags |= UK_NETBUF_F_PARTIAL_CSUM | UK_NETBUF_F_DATA_VALID;
+	return 0;
+}
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM */
+
 static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 {
 	struct uk_netdev *dev;
@@ -173,6 +237,15 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 		wpos += q->len;
 	}
 	nb->len = p->tot_len;
+
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+	if ((p->flags & PBUF_FLAG_TX_TCP_CSUM) &&
+	    uknetdev_tx_tcp_checksum(nb)) {
+		uk_pr_err("Invalid IPv4 TCP frame marked for checksum offload\n");
+		uk_netbuf_free_single(nb);
+		return ERR_VAL;
+	}
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM */
 
 	/* Transmit packet */
 	do {
@@ -585,6 +658,10 @@ err_t uknetdev_init(struct netif *nf)
 	netif_set_flags(nf, (NETIF_FLAG_BROADCAST
 			     | NETIF_FLAG_ETHARP
 			     | NETIF_FLAG_LINK_UP));
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+	if (uk_netdev_partial_csum_supported(lwip_data->dev_info.features))
+		netif_set_flags(nf, NETIF_FLAG_TX_TCP_CSUM);
+#endif /* CONFIG_LWIP_UKNETDEV_TX_CSUM */
 	LWIP_DEBUGF(NETIF_DEBUG,
 		    ("%s: %c%c%u: flags: %"PRIx8"\n",
 		     __func__, nf->name[0], nf->name[1], nf->num, nf->flags));
