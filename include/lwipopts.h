@@ -371,6 +371,10 @@ void sys_free(void *ptr);
 #define CHECKSUM_CHECK_ICMP6 1
 #define CHECKSUM_CHECK_TCP   1
 
+#if CONFIG_LWIP_UKNETDEV_TX_CSUM
+#define LWIP_TCP_TX_CSUM_OFFLOAD 1
+#endif
+
 /**
  * Debugging options
  */
