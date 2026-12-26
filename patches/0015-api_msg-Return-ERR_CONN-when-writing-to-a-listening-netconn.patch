@@ -1,0 +1,14 @@
+--- a/src/api/api_msg.c
++++ b/src/api/api_msg.c
+@@ -1821,7 +1821,10 @@
+   if (err == ERR_OK) {
+     if (NETCONNTYPE_GROUP(msg->conn->type) == NETCONN_TCP) {
+ #if LWIP_TCP
+-      if (msg->conn->state != NETCONN_NONE) {
++      if (msg->conn->state == NETCONN_LISTEN) {
++        /* a listening netconn is not connected and never will be */
++        err = ERR_CONN;
++      } else if (msg->conn->state != NETCONN_NONE) {
+         /* netconn is connecting, closing or in blocking write */
+         err = ERR_INPROGRESS;
+       } else if (msg->conn->pcb.tcp != NULL) {

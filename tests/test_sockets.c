@@ -104,4 +104,25 @@ UK_TESTCASE(lwip_sockets, reset_socket_reports_err_and_hup)
 	close(srv);
 }
 
+UK_TESTCASE(lwip_sockets, send_on_listening_socket_is_not_connected)
+{
+	struct sockaddr_in sa = {
+		.sin_family = AF_INET,
+		.sin_port = htons(TEST_PORT + 3),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	int fd;
+
+	fd = socket(AF_INET, SOCK_STREAM, 0);
+	UK_TEST_ASSERT(fd >= 0);
+	UK_TEST_ASSERT(bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	UK_TEST_ASSERT(listen(fd, 1) == 0);
+
+	errno = 0;
+	UK_TEST_EXPECT_SNUM_EQ(send(fd, "x", 1, MSG_NOSIGNAL), -1);
+	UK_TEST_EXPECT_SNUM_EQ(errno, ENOTCONN);
+
+	close(fd);
+}
+
 uk_testsuite_register(lwip_sockets, NULL);
