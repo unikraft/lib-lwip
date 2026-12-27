@@ -128,6 +128,14 @@ config LWIP_THREADS
 		Creates a core thread for the stack.
 endchoice
 
+config LWIP_CORE_ADAPTIVE_SPIN
+	bool "Adaptive spinning on the TCPIP core mutex"
+	depends on LWIP_THREADS && HAVE_SMP
+	default y
+	help
+	  Briefly spin for a TCPIP core-lock owner running on another CPU
+	  before sleeping on the mutex wait queue.
+
 choice
     prompt "Stack input mailbox size"
     depends on LWIP_THREADS
@@ -335,6 +343,8 @@ menuconfig LWIP_SOCKET
 	depends on LWIP_THREADS && (LWIP_UDP || LWIP_TCP)
 	bool "Socket API"
 	select LIBPOSIX_SOCKET
+	select LIBPOSIX_SOCKET_POLLED
+	select LIBUKFILE_FINALIZERS
 	default y
 
 if LWIP_SOCKET
