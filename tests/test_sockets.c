@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <uk/config.h>
 #include <uk/test.h>
 
 #define TEST_PORT	7350
@@ -103,5 +104,35 @@ UK_TESTCASE(lwip_sockets, reset_socket_reports_err_and_hup)
 
 	close(srv);
 }
+
+#ifndef CONFIG_LWIP_UDP
+static int lwip_test_dgram_errno(int family, int type)
+{
+	int fd;
+
+	errno = 0;
+	fd = socket(family, type, 0);
+	if (fd < 0)
+		return errno;
+	close(fd);
+	return 0;
+}
+
+UK_TESTCASE(lwip_sockets, disabled_udp_rejects_datagram_sockets)
+{
+	const int nonblock_type = SOCK_DGRAM | SOCK_NONBLOCK;
+
+	UK_TEST_EXPECT_SNUM_EQ(lwip_test_dgram_errno(AF_INET, SOCK_DGRAM),
+			       EPROTONOSUPPORT);
+	UK_TEST_EXPECT_SNUM_EQ(lwip_test_dgram_errno(AF_INET, nonblock_type),
+			       EPROTONOSUPPORT);
+#ifdef CONFIG_LWIP_IPV6
+	UK_TEST_EXPECT_SNUM_EQ(lwip_test_dgram_errno(AF_INET6, SOCK_DGRAM),
+			       EPROTONOSUPPORT);
+	UK_TEST_EXPECT_SNUM_EQ(lwip_test_dgram_errno(AF_INET6, nonblock_type),
+			       EPROTONOSUPPORT);
+#endif
+}
+#endif
 
 uk_testsuite_register(lwip_sockets, NULL);
