@@ -104,4 +104,56 @@ UK_TESTCASE(lwip_sockets, reset_socket_reports_err_and_hup)
 	close(srv);
 }
 
+UK_TESTCASE(lwip_sockets, partial_read_keeps_socket_readable)
+{
+	struct pollfd p;
+	char buf[16];
+	int cli, srv;
+
+	UK_TEST_ASSERT(test_connect(TEST_PORT + 3, &cli, &srv) == 0);
+	UK_TEST_EXPECT_SNUM_EQ(write(cli, "0123456789ABCDEF", 16), 16);
+
+	p = (struct pollfd){ .fd = srv, .events = POLLIN };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 1000), 1);
+
+	/* Read only part of the pending data: the rest must stay readable. */
+	UK_TEST_EXPECT_SNUM_EQ(read(srv, buf, 4), 4);
+	p = (struct pollfd){ .fd = srv, .events = POLLIN };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 0), 1);
+	UK_TEST_EXPECT(p.revents & POLLIN);
+
+	UK_TEST_EXPECT_SNUM_EQ(recv(srv, buf, 5, 0), 5);
+	p = (struct pollfd){ .fd = srv, .events = POLLIN };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 0), 1);
+
+	/* Drain the rest: nothing is left, so the socket is not readable. */
+	UK_TEST_EXPECT_SNUM_EQ(recv(srv, buf, sizeof(buf), 0), 7);
+	p = (struct pollfd){ .fd = srv, .events = POLLIN };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 0), 0);
+
+	close(cli);
+	close(srv);
+}
+
+UK_TESTCASE(lwip_sockets, peek_keeps_socket_readable)
+{
+	struct pollfd p;
+	char buf[16];
+	int cli, srv;
+
+	UK_TEST_ASSERT(test_connect(TEST_PORT + 4, &cli, &srv) == 0);
+	UK_TEST_EXPECT_SNUM_EQ(write(cli, "0123456789ABCDEF", 16), 16);
+
+	p = (struct pollfd){ .fd = srv, .events = POLLIN };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 1000), 1);
+
+	UK_TEST_EXPECT_SNUM_EQ(recv(srv, buf, 4, MSG_PEEK), 4);
+	p = (struct pollfd){ .fd = srv, .events = POLLIN };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 0), 1);
+	UK_TEST_EXPECT(p.revents & POLLIN);
+
+	close(cli);
+	close(srv);
+}
+
 uk_testsuite_register(lwip_sockets, NULL);
