@@ -11,7 +11,10 @@
 #include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
+#include <uk/arch/time.h>
+#include <uk/plat/time.h>
 #include <uk/test.h>
 
 #define TEST_PORT	7350
@@ -207,5 +210,59 @@ UK_TESTCASE(lwip_sockets, edge_triggered_epoll_reports_drained_send_buffer)
 	close(cli);
 	close(srv);
 }
+
+#if CONFIG_LWIP_SO_TIMEOUTS
+UK_TESTCASE(lwip_sockets, timeouts_are_kept_per_direction)
+{
+	const struct timeval rcv = { .tv_sec = 2, .tv_usec = 500000 };
+	const struct timeval snd = { .tv_sec = 1 };
+	struct timeval tv = { 0 };
+	socklen_t len = sizeof(tv);
+	int fd;
+
+	fd = socket(AF_INET, SOCK_STREAM, 0);
+	UK_TEST_ASSERT(fd >= 0);
+	UK_TEST_EXPECT_ZERO(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv,
+				       sizeof(rcv)));
+	UK_TEST_EXPECT_ZERO(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd,
+				       sizeof(snd)));
+	UK_TEST_EXPECT_ZERO(getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &len));
+	UK_TEST_EXPECT_SNUM_EQ(tv.tv_sec, rcv.tv_sec);
+	UK_TEST_EXPECT_SNUM_EQ(tv.tv_usec, rcv.tv_usec);
+	UK_TEST_EXPECT_ZERO(getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &len));
+	UK_TEST_EXPECT_SNUM_EQ(tv.tv_sec, snd.tv_sec);
+	UK_TEST_EXPECT_SNUM_EQ(tv.tv_usec, snd.tv_usec);
+	close(fd);
+}
+
+UK_TESTCASE(lwip_sockets, receive_timeout_ends_blocking_read)
+{
+	const struct timeval rcv = { .tv_usec = 50000 };
+	int cli, srv;
+	__nsec start;
+	ssize_t n;
+	char c;
+
+	UK_TEST_ASSERT(test_connect(TEST_PORT + 17, &cli, &srv) == 0);
+	UK_TEST_ASSERT(setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &rcv,
+				  sizeof(rcv)) == 0);
+
+	start = ukplat_monotonic_clock();
+	errno = 0;
+	n = read(srv, &c, 1);
+
+	UK_TEST_EXPECT_SNUM_EQ(n, -1);
+	UK_TEST_EXPECT_SNUM_EQ(errno, EAGAIN);
+	UK_TEST_EXPECT(ukplat_monotonic_clock() - start >=
+		       (__nsec)ukarch_time_usec_to_nsec(rcv.tv_usec));
+
+	/* The timeout does not affect data that arrives later. */
+	UK_TEST_EXPECT_SNUM_EQ(write(cli, "x", 1), 1);
+	UK_TEST_EXPECT_SNUM_EQ(read(srv, &c, 1), 1);
+
+	close(cli);
+	close(srv);
+}
+#endif /* CONFIG_LWIP_SO_TIMEOUTS */
 
 uk_testsuite_register(lwip_sockets, NULL);
