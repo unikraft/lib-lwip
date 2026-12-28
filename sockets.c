@@ -395,16 +395,18 @@ get_lwip_socket_events(struct lwip_sock *sock)
 	return events;
 }
 
-/* Called by lwIP with lightweight protection held */
-void
-lwip_posix_socket_event_callback(struct lwip_sock *sock,
-				 enum netconn_evt evt, u16_t len __unused)
+/* Called by lwIP with SYS_ARCH_PROTECT held. Returns the rising edges that
+ * follow from `evt`. If there are any, `file` is set to a weak reference that
+ * lwip_posix_socket_notify() releases.
+ */
+unsigned int
+lwip_posix_socket_events(struct lwip_sock *sock, enum netconn_evt evt,
+			 void **file)
 {
-	posix_sock *file = (posix_sock *)sock->sock_data;
 	unsigned int events;
 
-	if (!file)
-		return;
+	if (!sock->sock_data)
+		return 0;
 
 	switch (evt) {
 	case NETCONN_EVT_RCVPLUS:
@@ -417,9 +419,23 @@ lwip_posix_socket_event_callback(struct lwip_sock *sock,
 		events = EPOLLERR | EPOLLHUP;
 		break;
 	default:
-		return;
+		return 0;
 	}
-	posix_sock_event_set(file, get_lwip_socket_events(sock) & events);
+
+	events &= get_lwip_socket_events(sock);
+	if (events) {
+		uk_file_acquire_weak((posix_sock *)sock->sock_data);
+		*file = sock->sock_data;
+	}
+	return events;
+}
+
+/* Called by lwIP without SYS_ARCH_PROTECT, as this may take sleeping locks */
+void
+lwip_posix_socket_notify(void *file, unsigned int events)
+{
+	posix_sock_event_set((posix_sock *)file, events);
+	uk_file_release_weak((posix_sock *)file);
 }
 
 static unsigned int
