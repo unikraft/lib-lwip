@@ -18,11 +18,12 @@ index ad54979..4db3d3e 100644
  #endif /* LWIP_SOCKET_SELECT || LWIP_SOCKET_POLL */
        return i + LWIP_SOCKET_OFFSET;
      }
-@@ -2543,6 +2545,8 @@ event_callback(struct netconn *conn, enum netconn_evt evt, u16_t len)
+@@ -2543,6 +2545,9 @@ event_callback(struct netconn *conn, enum netconn_evt evt, u16_t len)
        break;
    }
  
-+  lwip_posix_socket_event_callback(sock, evt, len);
++  if (check_waiters || evt == NETCONN_EVT_RCVPLUS)
++    lwip_posix_socket_event_callback(sock, evt, len);
 +
    if (sock->select_waiting && check_waiters) {
      /* Save which events are active */

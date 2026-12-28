@@ -63,6 +63,9 @@
 		__rc;							\
 	})
 
+#define LWIP_READ_EVENTS (EPOLLIN | EPOLLRDNORM)
+#define LWIP_WRITE_EVENTS (EPOLLOUT | EPOLLWRNORM)
+
 static inline
 int _lwip_ignore_noncrit_msgflags(int flags)
 {
@@ -333,10 +336,18 @@ lwip_posix_socket_write(posix_sock *file, const struct iovec *iov,
 static int
 lwip_posix_socket_close(posix_sock *file)
 {
+	struct lwip_sock *sock;
 	int lwip_fd;
+	SYS_ARCH_DECL_PROTECT(lev);
 
 	lwip_fd = _lwip_getfd(file);
 	UK_ASSERT(lwip_fd >= 0);
+
+	SYS_ARCH_PROTECT(lev);
+	sock = lwip_socket_dbg_get_socket(lwip_fd);
+	UK_ASSERT(sock);
+	sock->sock_data = NULL;
+	SYS_ARCH_UNPROTECT(lev);
 
 	return LWIP_ERR(lwip_close, lwip_fd);
 }
@@ -367,7 +378,7 @@ get_lwip_socket_events(struct lwip_sock *sock)
 		 * does not wait, so the socket is readable.
 		 */
 		if (shut & NETCONN_SHUT_RD)
-			events |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
+			events |= LWIP_READ_EVENTS | EPOLLRDHUP;
 		/* Both directions are shut or the connection failed. */
 		if (shut == NETCONN_SHUT_RDWR)
 			events |= EPOLLHUP;
@@ -375,57 +386,75 @@ get_lwip_socket_events(struct lwip_sock *sock)
 #endif /* LWIP_TCP */
 
 	if (sock->lastdata.pbuf || sock->rcvevent > 0)
-		events |= EPOLLIN | EPOLLRDNORM;
+		events |= LWIP_READ_EVENTS;
 	if (sock->sendevent != 0)
-		events |= EPOLLOUT | EPOLLWRNORM;
+		events |= LWIP_WRITE_EVENTS;
 	if (sock->errevent != 0)
 		events |= EPOLLERR;
 
 	return events;
 }
 
+/* Called by lwIP with lightweight protection held */
 void
 lwip_posix_socket_event_callback(struct lwip_sock *sock,
-				 enum netconn_evt evt __unused,
-				 u16_t len __unused)
+				 enum netconn_evt evt, u16_t len __unused)
 {
-	posix_sock *sockobj;
+	posix_sock *file = (posix_sock *)sock->sock_data;
 	unsigned int events;
 
-	UK_ASSERT(sock);
-	if (unlikely(!sock->sock_data))
+	if (!file)
 		return;
 
-	sockobj = (posix_sock *)sock->sock_data;
-	UK_ASSERT(_lwip_getfd(sockobj) == sock->conn->socket);
+	switch (evt) {
+	case NETCONN_EVT_RCVPLUS:
+		events = LWIP_READ_EVENTS | EPOLLRDHUP | EPOLLHUP;
+		break;
+	case NETCONN_EVT_SENDPLUS:
+		events = LWIP_WRITE_EVENTS | EPOLLHUP;
+		break;
+	case NETCONN_EVT_ERROR:
+		events = EPOLLERR | EPOLLHUP;
+		break;
+	default:
+		return;
+	}
+	posix_sock_event_set(file, get_lwip_socket_events(sock) & events);
+}
 
-	events = get_lwip_socket_events(sock);
-	posix_sock_event_assign(sockobj, events);
+static unsigned int
+lwip_posix_socket_poll(posix_sock *file, unsigned int mask)
+{
+	unsigned int events = 0;
+	struct lwip_sock *sock;
+	SYS_ARCH_DECL_PROTECT(lev);
+
+	SYS_ARCH_PROTECT(lev);
+	sock = lwip_socket_dbg_get_socket(_lwip_getfd(file));
+	/* After close(), the descriptor may belong to another socket */
+	if (sock && sock->sock_data == file)
+		events = get_lwip_socket_events(sock);
+	SYS_ARCH_UNPROTECT(lev);
+
+	return events & mask;
 }
 
 static void
 lwip_posix_socket_poll_setup(posix_sock *file)
 {
-	int lwip_fd;
-	unsigned revents;
 	struct lwip_sock *sock;
 	SYS_ARCH_DECL_PROTECT(lev);
-
-	lwip_fd = _lwip_getfd(file);
 
 	SYS_ARCH_PROTECT(lev);
 	/* This is a bit hacky but lwip does not provide a different public
 	 * interface to get a reference to the socket. Furthermore, this
 	 * function does not increase the reference count which is good
-	 * as we do not hold the reference longer than the lock anyways. Since
-	 * we need to hold the lock for evaluating the socket state this fits
-	 * in well.
+	 * as we do not hold the reference longer than the lock anyways.
 	 */
-	sock = lwip_socket_dbg_get_socket(lwip_fd);
-	revents = get_lwip_socket_events(sock);
+	sock = lwip_socket_dbg_get_socket(_lwip_getfd(file));
+	UK_ASSERT(sock);
 	sock->sock_data = (void *)file;
 	SYS_ARCH_UNPROTECT(lev);
-	posix_sock_event_assign(file, revents);
 }
 
 static struct posix_socket_ops lwip_posix_socket_ops = {
@@ -449,6 +478,7 @@ static struct posix_socket_ops lwip_posix_socket_ops = {
 	.write		= lwip_posix_socket_write,
 	.close		= lwip_posix_socket_close,
 	.ioctl		= lwip_posix_socket_ioctl,
+	.poll		= lwip_posix_socket_poll,
 	.poll_setup	= lwip_posix_socket_poll_setup,
 };
 
