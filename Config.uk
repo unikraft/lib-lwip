@@ -200,6 +200,13 @@ config LWIP_LINGER
 		Enables support of the SO_LINGER socket option that allows delaying close()
 		if data still available in the socket.
 
+config LWIP_SO_TIMEOUTS
+	bool "Send and receive timeouts"
+	default y
+	help
+		Enables support of the SO_RCVTIMEO and SO_SNDTIMEO socket options.
+		Every socket call that has to wait then asks lwIP for its timeout.
+
 config LWIP_LOOPBACK
 	bool "Loopback traffic"
 	default y
@@ -335,6 +342,7 @@ menuconfig LWIP_SOCKET
 	depends on LWIP_THREADS && (LWIP_UDP || LWIP_TCP)
 	bool "Socket API"
 	select LIBPOSIX_SOCKET
+	select LIBPOSIX_SOCKET_POLLED
 	default y
 
 if LWIP_SOCKET

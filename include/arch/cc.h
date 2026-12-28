@@ -90,10 +90,29 @@
 #define SYS_ARCH_DECL_PROTECT(_x) \
 	unsigned long (_x)
 
+#if CONFIG_HAVE_SMP
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+unsigned long uk_lwip_sys_arch_protect(void);
+void uk_lwip_sys_arch_unprotect(unsigned long irqf);
+
+#ifdef __cplusplus
+}
+#endif
+
+#define SYS_ARCH_PROTECT(_x) \
+	({ (_x) = uk_lwip_sys_arch_protect(); })
+
+#define SYS_ARCH_UNPROTECT(_x) \
+	uk_lwip_sys_arch_unprotect((_x))
+#else /* !CONFIG_HAVE_SMP */
 #define SYS_ARCH_PROTECT(_x) \
 	({ (_x) = uk_lcpu_save_irqf(); })
 
 #define SYS_ARCH_UNPROTECT(_x) \
 	uk_lcpu_restore_irqf((_x))
+#endif /* !CONFIG_HAVE_SMP */
 
 #endif /* __LWIP_ARCH_CC_H__ */

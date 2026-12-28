@@ -1,0 +1,81 @@
+From: Jonas Borchelt <git.jb@connected.link>
+Subject: [PATCH] api: Serialize updates of netconn flags
+
+The TCP/IP thread and socket calls update different bits of the flags
+byte of a netconn. Protect each update, so that concurrent updates from
+several CPUs do not overwrite each other.
+
+Signed-off-by: Jonas Borchelt <git.jb@connected.link>
+
+diff --git a/src/api/api_msg.c b/src/api/api_msg.c
+index 37603f6..4e4c601 100644
+--- a/src/api/api_msg.c
++++ b/src/api/api_msg.c
+@@ -468,7 +468,7 @@ err_tcp(void *arg, err_t err)
+   /* store pending error */
+   conn->pending_err = err;
+   /* prevent application threads from blocking on 'recvmbox'/'acceptmbox' */
+-  conn->flags |= NETCONN_FLAG_MBOXCLOSED;
++  netconn_set_flags(conn, NETCONN_FLAG_MBOXCLOSED);
+ 
+   /* reset conn->state now before waking up other threads */
+   old_state = conn->state;
+@@ -920,7 +920,7 @@ netconn_mark_mbox_invalid(struct netconn *conn)
+   void *msg = LWIP_CONST_CAST(void *, &netconn_deleted);
+ 
+   /* Prevent new calls/threads from reading from the mbox */
+-  conn->flags |= NETCONN_FLAG_MBOXINVALID;
++  netconn_set_flags(conn, NETCONN_FLAG_MBOXINVALID);
+ 
+   SYS_ARCH_LOCKED(num_waiting = conn->mbox_threads_waiting);
+   for (i = 0; i < num_waiting; i++) {
+@@ -1756,7 +1756,7 @@ err_mem:
+         /* non-blocking write did not write everything: mark the pcb non-writable
+            and let poll_tcp check writable space to mark the pcb writable again */
+         API_EVENT(conn, NETCONN_EVT_SENDMINUS, 0);
+-        conn->flags |= NETCONN_FLAG_CHECK_WRITESPACE;
++        netconn_set_flags(conn, NETCONN_FLAG_CHECK_WRITESPACE);
+       } else if ((tcp_sndbuf(conn->pcb.tcp) <= TCP_SNDLOWAT) ||
+                  (tcp_sndqueuelen(conn->pcb.tcp) >= TCP_SNDQUEUELOWAT)) {
+         /* The queued byte- or pbuf-count exceeds the configured low-water limit,
+diff --git a/src/api/sockets.c b/src/api/sockets.c
+index 96ae0e9..1d98e72 100644
+--- a/src/api/sockets.c
++++ b/src/api/sockets.c
+@@ -1727,7 +1727,7 @@ lwip_socket(int domain, int type, int protocol)
+ #if LWIP_NETBUF_RECVINFO
+       if (conn) {
+         /* netconn layer enables pktinfo by default, sockets default to off */
+-        conn->flags &= ~NETCONN_FLAG_PKTINFO;
++        netconn_clear_flags(conn, NETCONN_FLAG_PKTINFO);
+       }
+ #endif /* LWIP_NETBUF_RECVINFO */
+       break;
+@@ -3509,9 +3509,9 @@ lwip_setsockopt_impl(int s, int level, int optname, const void *optval, socklen_
+         case IP_PKTINFO:
+           LWIP_SOCKOPT_CHECK_OPTLEN_CONN_PCB_TYPE(sock, optlen, int, NETCONN_UDP);
+           if (*(const int *)optval) {
+-            sock->conn->flags |= NETCONN_FLAG_PKTINFO;
++            netconn_set_flags(sock->conn, NETCONN_FLAG_PKTINFO);
+           } else {
+-            sock->conn->flags &= ~NETCONN_FLAG_PKTINFO;
++            netconn_clear_flags(sock->conn, NETCONN_FLAG_PKTINFO);
+           }
+           break;
+ #endif /* LWIP_NETBUF_RECVINFO */
+diff --git a/src/include/lwip/api.h b/src/include/lwip/api.h
+index c2afaf2..a79159d 100644
+--- a/src/include/lwip/api.h
++++ b/src/include/lwip/api.h
+@@ -369,8 +369,9 @@ err_t   netconn_gethostbyname(const char *name, ip_addr_t *addr);
+ err_t   netconn_err(struct netconn *conn);
+ #define netconn_recv_bufsize(conn)      ((conn)->recv_bufsize)
+ 
+-#define netconn_set_flags(conn, set_flags)     do { (conn)->flags = (u8_t)((conn)->flags |  (set_flags)); } while(0)
+-#define netconn_clear_flags(conn, clr_flags)   do { (conn)->flags = (u8_t)((conn)->flags & (u8_t)(~(clr_flags) & 0xff)); } while(0)
++/* The TCP/IP thread and socket calls update different bits of the same byte */
++#define netconn_set_flags(conn, set_flags)     SYS_ARCH_LOCKED((conn)->flags = (u8_t)((conn)->flags |  (set_flags)))
++#define netconn_clear_flags(conn, clr_flags)   SYS_ARCH_LOCKED((conn)->flags = (u8_t)((conn)->flags & (u8_t)(~(clr_flags) & 0xff)))
+ #define netconn_is_flag_set(conn, flag)        (((conn)->flags & (flag)) != 0)
+ 
+ /** Set the blocking status of netconn calls (@todo: write/send is missing) */
