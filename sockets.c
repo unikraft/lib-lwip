@@ -42,11 +42,10 @@
 #include <lwip/sockets.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <lwip/priv/api_msg.h>
 #include <lwip/priv/sockets_priv.h>
 #include <lwip/api.h>
 #include <lwip/sys.h>
-#include <lwip/tcp.h>
-#include <lwip/tcpbase.h>
 
 /* Call an lwip function and keep the errno of the caller. On failure,
  * return -errno, or -EIO if lwip did not set a valid errno.
@@ -353,15 +352,6 @@ lwip_posix_socket_ioctl(posix_sock *file, int request, void *argp)
 	return LWIP_ERR(lwip_ioctl, lwip_fd, request, argp);
 }
 
-#if LWIP_NETCONN_FULLDUPLEX
-#define NETCONN_RECVMBOX_WAITABLE(conn)					\
-	(sys_mbox_valid(&(conn)->recvmbox) &&				\
-	 (((conn)->flags & NETCONN_FLAG_MBOXINVALID) == 0))
-#else /* LWIP_NETCONN_FULLDUPLEX */
-#define NETCONN_RECVMBOX_WAITABLE(conn)					\
-	sys_mbox_valid(&(conn)->recvmbox)
-#endif /* LWIP_NETCONN_FULLDUPLEX */
-
 static unsigned int
 get_lwip_socket_events(struct lwip_sock *sock)
 {
@@ -369,26 +359,20 @@ get_lwip_socket_events(struct lwip_sock *sock)
 
 	UK_ASSERT(sock);
 
-	if ((NETCONNTYPE_GROUP(sock->conn->type) == NETCONN_TCP)) {
-		/* The receive side is shut (EOF read or SHUT_RD). A read
+#if LWIP_TCP
+	if (NETCONNTYPE_GROUP(sock->conn->type) == NETCONN_TCP) {
+		unsigned int shut = sock->conn->shut;
+
+		/* The receive side is shut (FIN received or SHUT_RD). A read
 		 * does not wait, so the socket is readable.
 		 */
-		if ((sock->conn->state == NETCONN_NONE) &&
-		    (!NETCONN_RECVMBOX_WAITABLE(sock->conn)))
+		if (shut & NETCONN_SHUT_RD)
 			events |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
-
-                /* Check whether the TCP connection is in CLOSE_WAIT (= got a
-                 * FIN packet). In that case the peer will not sent more data
-                 * and we can tell the application that the receive buffer is
-                 * everything we got until the EOF.
-                 */
-                if (sock->conn->pcb.tcp == NULL ||
-		    sock->conn->pcb.tcp->state == CLOSE_WAIT)
-			events |= EPOLLRDHUP;
-
-		if (sock->conn->pcb.tcp == NULL)
+		/* Both directions are shut or the connection failed. */
+		if (shut == NETCONN_SHUT_RDWR)
 			events |= EPOLLHUP;
 	}
+#endif /* LWIP_TCP */
 
 	if (sock->lastdata.pbuf || sock->rcvevent > 0)
 		events |= EPOLLIN | EPOLLRDNORM;

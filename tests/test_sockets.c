@@ -104,4 +104,27 @@ UK_TESTCASE(lwip_sockets, reset_socket_reports_err_and_hup)
 	close(srv);
 }
 
+UK_TESTCASE(lwip_sockets, socket_shut_in_both_directions_reports_hup)
+{
+	struct pollfd p;
+	int cli, srv;
+
+	UK_TEST_ASSERT(test_connect(TEST_PORT + 14, &cli, &srv) == 0);
+
+	/* A socket that only shut its send side stays open and writable */
+	UK_TEST_EXPECT_ZERO(shutdown(srv, SHUT_WR));
+	p = (struct pollfd){ .fd = srv, .events = POLLOUT | POLLRDHUP };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 0), 1);
+	UK_TEST_EXPECT_SNUM_EQ(p.revents, POLLOUT);
+
+	close(cli);
+	p = (struct pollfd){ .fd = srv, .events = POLLIN };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 1000), 1);
+	p = (struct pollfd){ .fd = srv, .events = POLLIN | POLLRDHUP };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 0), 1);
+	UK_TEST_EXPECT_SNUM_EQ(p.revents, POLLIN | POLLRDHUP | POLLHUP);
+
+	close(srv);
+}
+
 uk_testsuite_register(lwip_sockets, NULL);
