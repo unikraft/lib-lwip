@@ -103,6 +103,9 @@ struct lwip_netdev_data {
  */
 UK_CTASSERT((sizeof(struct lwip_netdev_data)) <= CONFIG_UK_NETDEV_SCRATCH_SIZE);
 
+/* Time between two attempts to refill an empty receive ring */
+#define UKNETDEV_REFILL_RETRY_MSEC 10
+
 #define netif_to_uknetdev(nf) \
 	((struct uk_netdev *) (nf)->state)
 
@@ -197,8 +200,9 @@ static err_t uknetdev_output(struct netif *nf, struct pbuf *p)
 	return ERR_OK;
 }
 
-static void uknetdev_input(struct uk_netdev *dev,
-			   uint16_t queue_id __unused, void *argp)
+/* Returns non-zero if the driver could not refill the receive ring at last */
+static int uknetdev_input(struct uk_netdev *dev,
+			  uint16_t queue_id __unused, void *argp)
 {
 	struct netif *nf = (struct netif *) argp;
 	struct uk_netbuf *nb, *nbi;
@@ -289,7 +293,30 @@ static void uknetdev_input(struct uk_netdev *dev,
 			uk_netbuf_free_single(nb);
 		}
 	} while (uk_netdev_status_more(ret));
+
+	return ret >= 0 && uk_netdev_status_test_set(ret,
+						     UK_NETDEV_STATUS_UNDERRUN);
 }
+
+#ifndef CONFIG_LWIP_NOTHREADS
+/* Receive event. The driver refills the ring only when it is polled. If it runs
+ * out of memory and the ring runs empty, no packet can arrive any more, so no
+ * event would poll it again and reception would stop for good. Poll it again
+ * after a while, when other threads had a chance to release buffers.
+ */
+static void uknetdev_rx_event(struct uk_netdev *dev, uint16_t queue_id,
+			      void *argp)
+{
+#ifdef CONFIG_LIBUKNETDEV_DISPATCHERTHREADS
+	while (uknetdev_input(dev, queue_id, argp))
+		uk_sched_thread_sleep(ukarch_time_msec_to_nsec(
+						UKNETDEV_REFILL_RETRY_MSEC));
+#else /* !CONFIG_LIBUKNETDEV_DISPATCHERTHREADS */
+	/* Interrupt context: not possible to wait here */
+	uknetdev_input(dev, queue_id, argp);
+#endif /* !CONFIG_LIBUKNETDEV_DISPATCHERTHREADS */
+}
+#endif /* !CONFIG_LWIP_NOTHREADS */
 
 /*
  * TODO: We are not exporting any error states to the user. This is inline
@@ -528,7 +555,7 @@ err_t uknetdev_init(struct netif *nf)
 	rxq_conf.callback = NULL;
 	rxq_conf.callback_cookie = NULL;
 #else  /* CONFIG_LWIP_NOTHREADS */
-	rxq_conf.callback = uknetdev_input;
+	rxq_conf.callback = uknetdev_rx_event;
 	rxq_conf.callback_cookie = nf;
 #ifdef CONFIG_LIBUKNETDEV_DISPATCHERTHREADS
 	rxq_conf.s = uk_sched_current();
