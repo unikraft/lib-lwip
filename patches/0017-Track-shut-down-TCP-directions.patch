@@ -1,0 +1,61 @@
+From: Jonas Borchelt <git.jb@connected.link>
+Subject: [PATCH] api: Track the shut down directions of TCP netconns
+
+Record in the netconn which directions are shut down. The socket layer
+can then report this state without reading the PCB, which it may only
+access with the core locked.
+
+Signed-off-by: Jonas Borchelt <git.jb@connected.link>
+
+diff --git a/src/api/api_msg.c b/src/api/api_msg.c
+index 4e4c601..2cd0a56 100644
+--- a/src/api/api_msg.c
++++ b/src/api/api_msg.c
+@@ -357,6 +357,9 @@ recv_tcp(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
+ #if LWIP_SO_RCVBUF
+     SYS_ARCH_INC(conn->recv_avail, len);
+ #endif /* LWIP_SO_RCVBUF */
++    if (p == NULL) {
++      conn->shut |= NETCONN_SHUT_RD;
++    }
+     /* Register event with callback */
+     API_EVENT(conn, NETCONN_EVT_RCVPLUS, len);
+   }
+@@ -465,6 +468,7 @@ err_tcp(void *arg, err_t err)
+ 
+   /* when err is called, the pcb is deallocated, so delete the reference */
+   conn->pcb.tcp = NULL;
++  conn->shut = NETCONN_SHUT_RDWR;
+   /* store pending error */
+   conn->pending_err = err;
+   /* prevent application threads from blocking on 'recvmbox'/'acceptmbox' */
+@@ -779,6 +783,7 @@ netconn_alloc(enum netconn_type t, netconn_callback callback)
+ 
+ #if LWIP_TCP
+   sys_mbox_set_invalid(&conn->acceptmbox);
++  conn->shut         = 0;
+ #endif
+   conn->state        = NETCONN_NONE;
+ #if LWIP_SOCKET
+@@ -1085,6 +1090,7 @@ lwip_netconn_do_close_internal(struct netconn *conn  WRITE_DELAYED_PARAM)
+     conn->current_msg = NULL;
+     conn->state = NETCONN_NONE;
+     if (err == ERR_OK) {
++      conn->shut |= shut;
+       if (shut_close) {
+         /* Set back some callback pointers as conn is going away */
+         conn->pcb.tcp = NULL;
+diff --git a/src/include/lwip/api.h b/src/include/lwip/api.h
+index a79159d..d2c43ac 100644
+--- a/src/include/lwip/api.h
++++ b/src/include/lwip/api.h
+@@ -276,6 +276,9 @@ struct netconn {
+   /** flags holding more netconn-internal state, see NETCONN_FLAG_* defines */
+   u8_t flags;
+ #if LWIP_TCP
++  /** TCP: directions that are shut down, a combination of NETCONN_SHUT_*.
++      Written with the core locked, may be read without it. */
++  u8_t shut;
+   /** TCP: when data passed to netconn_write doesn't fit into the send buffer,
+       this temporarily stores the message.
+       Also used during connect and close. */

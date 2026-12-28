@@ -1,0 +1,29 @@
+From: Jonas Borchelt <git.jb@connected.link>
+Subject: [PATCH] api: Detach netconns from freed sockets
+
+free_socket() frees the socket first and deletes the netconn afterwards.
+Without LWIP_NETCONN_FULLDUPLEX, netconn_delete() runs
+lwip_netconn_do_delconn() a second time. The PCB is gone by then, so it
+raises NETCONN_EVT_RCVPLUS and NETCONN_EVT_SENDPLUS for the socket number
+of the netconn. If another thread has allocated this socket in the
+meantime, the socket counts data that does not exist.
+
+Clear the callback of the netconn while the socket is freed.
+
+Signed-off-by: Jonas Borchelt <git.jb@connected.link>
+
+diff --git a/src/api/sockets.c b/src/api/sockets.c
+--- a/src/api/sockets.c
++++ b/src/api/sockets.c
+@@ -592,6 +592,11 @@
+   sock->lastdata.pbuf = NULL;
+   *conn = sock->conn;
+   sock->conn = NULL;
++  if (*conn != NULL) {
++    /* The socket can be allocated again before the netconn is deleted. Events
++       that are raised during the deletion must not reach the new user. */
++    (*conn)->callback = NULL;
++  }
+   return 1;
+ }
+ 

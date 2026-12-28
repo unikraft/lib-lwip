@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 
 #include <uk/test.h>
@@ -101,6 +102,109 @@ UK_TESTCASE(lwip_sockets, reset_socket_reports_err_and_hup)
 	UK_TEST_EXPECT(p.revents & POLLHUP);
 	UK_TEST_EXPECT(p.revents & POLLIN);
 
+	close(srv);
+}
+
+UK_TESTCASE(lwip_sockets, socket_shut_in_both_directions_reports_hup)
+{
+	struct pollfd p;
+	int cli, srv;
+
+	UK_TEST_ASSERT(test_connect(TEST_PORT + 14, &cli, &srv) == 0);
+
+	/* A socket that only shut its send side stays open and writable */
+	UK_TEST_EXPECT_ZERO(shutdown(srv, SHUT_WR));
+	p = (struct pollfd){ .fd = srv, .events = POLLOUT | POLLRDHUP };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 0), 1);
+	UK_TEST_EXPECT_SNUM_EQ(p.revents, POLLOUT);
+
+	close(cli);
+	p = (struct pollfd){ .fd = srv, .events = POLLIN };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 1000), 1);
+	p = (struct pollfd){ .fd = srv, .events = POLLIN | POLLRDHUP };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 0), 1);
+	UK_TEST_EXPECT_SNUM_EQ(p.revents, POLLIN | POLLRDHUP | POLLHUP);
+
+	close(srv);
+}
+
+UK_TESTCASE(lwip_sockets, partially_read_socket_is_readable)
+{
+	struct pollfd p;
+	int cli, srv;
+	char c;
+
+	UK_TEST_ASSERT(test_connect(TEST_PORT + 15, &cli, &srv) == 0);
+	UK_TEST_EXPECT_SNUM_EQ(write(cli, "ab", 2), 2);
+	UK_TEST_EXPECT_SNUM_EQ(read(srv, &c, 1), 1);
+
+	p = (struct pollfd){ .fd = srv, .events = POLLIN };
+	UK_TEST_EXPECT_SNUM_EQ(poll(&p, 1, 0), 1);
+	UK_TEST_EXPECT_SNUM_EQ(p.revents, POLLIN);
+
+	UK_TEST_EXPECT_SNUM_EQ(read(srv, &c, 1), 1);
+	UK_TEST_EXPECT_ZERO(poll(&p, 1, 0));
+
+	close(cli);
+	close(srv);
+}
+
+UK_TESTCASE(lwip_sockets, edge_triggered_epoll_reports_each_arrival)
+{
+	struct epoll_event ev = { .events = EPOLLIN | EPOLLET };
+	int cli, srv, epfd;
+
+	UK_TEST_ASSERT(test_connect(TEST_PORT + 16, &cli, &srv) == 0);
+	epfd = epoll_create1(0);
+	UK_TEST_ASSERT(epfd >= 0);
+	UK_TEST_EXPECT_ZERO(epoll_ctl(epfd, EPOLL_CTL_ADD, srv, &ev));
+	UK_TEST_EXPECT_ZERO(epoll_wait(epfd, &ev, 1, 0));
+
+	UK_TEST_EXPECT_SNUM_EQ(write(cli, "a", 1), 1);
+	UK_TEST_EXPECT_SNUM_EQ(epoll_wait(epfd, &ev, 1, 1000), 1);
+	UK_TEST_EXPECT_ZERO(epoll_wait(epfd, &ev, 1, 0));
+
+	/* The first byte is still unread */
+	UK_TEST_EXPECT_SNUM_EQ(write(cli, "b", 1), 1);
+	UK_TEST_EXPECT_SNUM_EQ(epoll_wait(epfd, &ev, 1, 1000), 1);
+	UK_TEST_EXPECT_ZERO(epoll_wait(epfd, &ev, 1, 0));
+
+	close(epfd);
+	close(cli);
+	close(srv);
+}
+
+UK_TESTCASE(lwip_sockets, edge_triggered_epoll_reports_drained_send_buffer)
+{
+	struct epoll_event ev = { .events = EPOLLOUT | EPOLLET };
+	static char buf[4096];
+	int cli, srv, epfd;
+	size_t sent = 0;
+	ssize_t n;
+
+	UK_TEST_ASSERT(test_connect(TEST_PORT + 18, &cli, &srv) == 0);
+	epfd = epoll_create1(0);
+	UK_TEST_ASSERT(epfd >= 0);
+	UK_TEST_EXPECT_ZERO(epoll_ctl(epfd, EPOLL_CTL_ADD, cli, &ev));
+	UK_TEST_EXPECT_SNUM_EQ(epoll_wait(epfd, &ev, 1, 0), 1);
+
+	while ((n = send(cli, buf, sizeof(buf), MSG_DONTWAIT)) > 0)
+		sent += n;
+	UK_TEST_EXPECT_SNUM_EQ(errno, EAGAIN);
+	UK_TEST_EXPECT_ZERO(epoll_wait(epfd, &ev, 1, 0));
+
+	while (sent) {
+		n = read(srv, buf, sizeof(buf));
+		if (n <= 0)
+			break;
+		sent -= n;
+	}
+	UK_TEST_EXPECT_ZERO(sent);
+	UK_TEST_EXPECT_SNUM_EQ(epoll_wait(epfd, &ev, 1, 1000), 1);
+	UK_TEST_EXPECT(ev.events & EPOLLOUT);
+
+	close(epfd);
+	close(cli);
 	close(srv);
 }
 
