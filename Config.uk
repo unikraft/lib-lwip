@@ -22,6 +22,12 @@ config LWIP_RELEASE212
 	help
 		An official release from the lwIP community.
 
+config LWIP_RELEASE221
+	bool "Release 2.2.1"
+	help
+		The lwIP 2.2.1 release, from the STABLE-2_2_1_RELEASE tag of
+		unikraft/fork-lwip.
+
 config LWIP_LATEST21X
 	bool "Latest 2.1.x (unofficial)"
 	help

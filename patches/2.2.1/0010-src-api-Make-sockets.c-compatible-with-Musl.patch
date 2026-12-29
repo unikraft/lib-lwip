@@ -1,0 +1,36 @@
+From 9125cccb6d4fa4452a22774b004090ec056d762a Mon Sep 17 00:00:00 2001
+Message-Id: <9125cccb6d4fa4452a22774b004090ec056d762a.1669455026.git.razvand@unikraft.io>
+From: Razvan Deaconescu <razvand@unikraft.io>
+Date: Sun, 20 Nov 2022 17:11:56 +0200
+Subject: [PATCH 1/2] src/api: Make sockets.c compatible with Musl
+
+Remove functions, macros and variables from `src/api/sockets.c` to make
+it compatible with Musl.
+
+Signed-off-by: Razvan Deaconescu <razvand@unikraft.io>
+[Cristian Andrei: ported to lwIP 2.2.1; drop the _BSD_SOURCE define and
+the sa_len changes, as 2.2.1 doesn't use sa_len once 0007 removes
+LWIP_SOCKET_HAVE_SA_LEN]
+Signed-off-by: Cristian Andrei <cristian.andrei1423@gmail.com>
+---
+diff --git a/src/api/sockets.c b/src/api/sockets.c
+index 800926d2..3c0c5145 100644
+--- a/src/api/sockets.c
++++ b/src/api/sockets.c
+@@ -65,6 +65,8 @@
+ #endif
+ 
+ #include <string.h>
++#include <fcntl.h>
++#include <sys/ioctl.h>
+ 
+ #ifdef LWIP_HOOK_FILENAME
+ #include LWIP_HOOK_FILENAME
+@@ -132,6 +134,7 @@
+ #endif /* LWIP_SOCKET_HAVE_SA_LEN */
+ 
+ #if LWIP_IPV4
++#define SIN_ZERO_LEN 8
+ #define IP4ADDR_PORT_TO_SOCKADDR(sin, ipaddr, port) do { \
+       IP4ADDR_SOCKADDR_SET_LEN(sin); \
+       (sin)->sin_family = AF_INET; \
