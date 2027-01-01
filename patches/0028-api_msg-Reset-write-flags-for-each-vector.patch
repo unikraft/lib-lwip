@@ -1,0 +1,26 @@
+From: Shiwang <shiwang@Shiwangs-MacBook-Air.local>
+Subject: [PATCH] api_msg: Reset write flags for each vector
+
+lwip_netconn_do_writemore() sets TCP_WRITE_FLAG_MORE in apiflags for an
+earlier vector and never clears it. The last vector of a sendmsg() or
+writev() call then reaches tcp_write() with the flag still set, so the
+segment that ends the write goes out without PSH.
+
+Restart apiflags from the caller's flags on each iteration so
+TCP_WRITE_FLAG_MORE is only set when another vector or chunk follows.
+
+Signed-off-by: Shiwang <shiwang@Shiwangs-MacBook-Air.local>
+
+diff --git a/src/api/api_msg.c b/src/api/api_msg.c
+index 3f08e03..9cbc384 100644
+--- a/src/api/api_msg.c
++++ b/src/api/api_msg.c
+@@ -1677,6 +1677,8 @@ lwip_netconn_do_writemore(struct netconn *conn  WRITE_DELAYED_PARAM)
+ #endif /* LWIP_SO_SNDTIMEO */
+   {
+     do {
++      /* Restart from caller flags so TCP_WRITE_FLAG_MORE does not carry over to the last vector. */
++      apiflags = conn->current_msg->msg.w.apiflags;
+       dataptr = (const u8_t *)conn->current_msg->msg.w.vector->ptr + conn->current_msg->msg.w.vector_off;
+       diff = conn->current_msg->msg.w.vector->len - conn->current_msg->msg.w.vector_off;
+       if (diff > 0xffffUL) { /* max_u16_t */
